@@ -79,3 +79,17 @@ metadata:
     pod-security.kubernetes.io/enforce: privileged
     pod-security.kubernetes.io/audit: privileged
     pod-security.kubernetes.io/warn: privileged
+---
+# Prometheus, Alertmanager, Grafana, Loki and Alloy (monitoring.yaml, loki.yaml, alloy.yaml).
+# Privileged: node-exporter needs hostNetwork/hostPID and Alloy reads /var/log/pods from the host.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+  labels:
+    kubernetes.io/metadata.name: monitoring
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged

@@ -1,0 +1,57 @@
+{{- if and .Values.grafana.enabled .Values.domain }}
+{{- $host := printf "%s.%s" .Values.grafana.subdomain .Values.domain }}
+# Grafana on {{ $host }}. Grafana's own login protects it (admin password: the grafanaAdminPassword
+# Pulumi output). The Service lives in another namespace, which Traefik allows (allowCrossNamespace).
+{{- if include "ctf-edge.tls" . }}
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: grafana-http
+  namespace: {{ .Release.Namespace }}
+spec:
+  entryPoints: [web]
+  routes:
+    - kind: Rule
+      match: Host(`{{ $host }}`)
+      middlewares:
+        - name: redirect-https
+      services:
+        - name: {{ .Values.grafana.service }}
+          namespace: {{ .Values.grafana.namespace }}
+          port: {{ .Values.grafana.port }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: grafana
+  namespace: {{ .Release.Namespace }}
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: Host(`{{ $host }}`)
+      middlewares:
+        - name: security-headers
+      services:
+        - name: {{ .Values.grafana.service }}
+          namespace: {{ .Values.grafana.namespace }}
+          port: {{ .Values.grafana.port }}
+  tls:
+    secretName: ctf-tls
+{{- else }}
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: grafana
+  namespace: {{ .Release.Namespace }}
+spec:
+  entryPoints: [web]
+  routes:
+    - kind: Rule
+      match: Host(`{{ $host }}`)
+      services:
+        - name: {{ .Values.grafana.service }}
+          namespace: {{ .Values.grafana.namespace }}
+          port: {{ .Values.grafana.port }}
+{{- end }}
+{{- end }}

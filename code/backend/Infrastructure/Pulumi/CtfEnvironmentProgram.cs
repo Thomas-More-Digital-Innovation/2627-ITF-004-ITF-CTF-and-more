@@ -80,6 +80,8 @@ namespace Infrastructure.Pulumi
         public bool AcmeStaging { get; set; } = false;
         /// <summary>Cloudflare API token with Zone:Read and DNS:Edit on the domain's zone, for DNS-01 challenges.</summary>
         public string? CloudflareApiToken { get; set; }
+        /// <summary>Discord webhook URL Alertmanager posts CTF alerts to. Empty = alerts only show in Grafana/Alertmanager.</summary>
+        public string? DiscordWebhookUrl { get; set; }
         /// <summary>Repo/path of the Helm chart holding the domain-dependent objects (issuer, certificate, routes).</summary>
         public string EdgeChartRepoUrl { get; set; } = "https://github.com/Thomas-More-Digital-Innovation/2627-ITF-004-ITF-CTF-and-more.git";
         public string EdgeChartPath { get; set; } = "code/k8s/ctf-edge";
@@ -426,6 +428,7 @@ return hs
             // With server-side apply Pulumi only manages metadata.name, so the two never fight.
             var ctfNamespace = BareNamespace("ctf", k8sProvider, ciliumRelease);
             var ctfBuildNamespace = BareNamespace("ctf-build", k8sProvider, ciliumRelease);
+            var monitoringNamespace = BareNamespace("monitoring", k8sProvider, ciliumRelease);
 
             // Builder pods only get the GitLab credentials they need (no CTFd admin credentials).
             _ = new K8s.Core.V1.Secret("ctf-build-gitlab-credentials", new K8s.Types.Inputs.Core.V1.SecretArgs
@@ -489,6 +492,27 @@ return hs
                     ["password"] = dbPassword.Result,
                 },
             }, new CustomResourceOptions { Provider = k8sProvider, DependsOn = { ctfNamespace } });
+
+            // Grafana admin login, read by the Grafana chart via admin.existingSecret (code/k8s/ctf/monitoring.yaml).
+            var grafanaAdminPassword = new RandomPassword("grafana-admin-password", new RandomPasswordArgs { Length = 32, Special = false });
+            _ = new K8s.Core.V1.Secret("grafana-admin", new K8s.Types.Inputs.Core.V1.SecretArgs
+            {
+                Metadata = new ObjectMetaArgs { Name = "grafana-admin", Namespace = "monitoring" },
+                StringData =
+                {
+                    ["admin-user"] = "admin",
+                    ["admin-password"] = grafanaAdminPassword.Result,
+                },
+            }, new CustomResourceOptions { Provider = k8sProvider, DependsOn = { monitoringNamespace } });
+
+            // Mounted into Alertmanager (alertmanagerSpec.secrets, code/k8s/ctf/monitoring.yaml) and read through
+            // webhook_url_file. Always created so the mount exists; with an empty value Alertmanager only logs
+            // that it could not send.
+            _ = new K8s.Core.V1.Secret("alertmanager-discord", new K8s.Types.Inputs.Core.V1.SecretArgs
+            {
+                Metadata = new ObjectMetaArgs { Name = "alertmanager-discord", Namespace = "monitoring" },
+                StringData = { ["webhook-url"] = Output.CreateSecret(clusterOpts.DiscordWebhookUrl ?? string.Empty) },
+            }, new CustomResourceOptions { Provider = k8sProvider, DependsOn = { monitoringNamespace } });
 
             // Consumed by the Redis StatefulSet in code/k8s/ctf/redis.yaml.
             _ = new K8s.Core.V1.Secret("ctfd-redis", new K8s.Types.Inputs.Core.V1.SecretArgs
@@ -614,6 +638,7 @@ return hs
             {
                 ["talosconfig"] = Output.CreateSecret(clientConfig.Apply(c => c.TalosConfig)),
                 ["kubeconfig"] = Output.CreateSecret(kubeconfig.KubeconfigRaw),
+                ["grafanaAdminPassword"] = Output.CreateSecret(grafanaAdminPassword.Result),
             };
         }
 

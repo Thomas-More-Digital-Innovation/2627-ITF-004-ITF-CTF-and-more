@@ -63,3 +63,15 @@ spec:
       memory: 512Mi
     limits:
       memory: 1Gi
+
+  # mysqld-exporter for Prometheus (Galera cluster size, node state; monitoring-alerts.yaml).
+  # The operator runs it as a separate ctfd-db-metrics Deployment and creates a read-only monitoring
+  # user whose password it generates into the ctfd-db-metrics Secret; the Galera pods are not changed.
+  metrics:
+    enabled: true
+    passwordSecretKeyRef:
+      name: ctfd-db-metrics
+      key: password
+      generate: true
+    serviceMonitor:
+      interval: 30s

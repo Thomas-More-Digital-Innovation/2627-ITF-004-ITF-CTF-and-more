@@ -24,6 +24,16 @@ spec:
             allowCrossNamespace: true
           kubernetesIngress:
             enabled: true
+        # Request count/latency per backend service for Prometheus: the CTFd panels and alerts
+        # (monitoring-dashboards.yaml, monitoring-alerts.yaml) are measured here.
+        metrics:
+          prometheus:
+            service:
+              enabled: true
+            serviceMonitor:
+              enabled: true
+            # The ServiceMonitor CRD is installed by prometheus-crds.yaml; don't make the chart look it up.
+            disableAPICheck: true
   destination:
     server: https://kubernetes.default.svc
     namespace: traefik

@@ -21,6 +21,11 @@ spec:
         # The pre-upgrade hook Job does not work with ArgoCD (it is not run as a Helm hook).
         preUpgradeChecker:
           jobEnabled: false
+        # Volume/node/disk metrics for Prometheus (monitoring.yaml, alerts in monitoring-alerts.yaml).
+        # The ServiceMonitor CRD comes from prometheus-crds.yaml (wave -3).
+        metrics:
+          serviceMonitor:
+            enabled: true
         persistence:
           defaultClass: true
           defaultClassReplicaCount: 3

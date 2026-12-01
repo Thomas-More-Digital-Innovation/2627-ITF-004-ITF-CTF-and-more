@@ -14,3 +14,12 @@ acme:
 ctfd:
   service: ctfd-web
   port: 8000
+
+# Grafana (code/k8s/ctf/monitoring.yaml) on grafana.<domain>, only when a domain is set. TLS uses the
+# same wildcard certificate as CTFd. Needs a DNS record for grafana.<domain> pointing at Traefik.
+grafana:
+  enabled: true
+  subdomain: grafana
+  namespace: monitoring
+  service: kube-prometheus-stack-grafana
+  port: 80

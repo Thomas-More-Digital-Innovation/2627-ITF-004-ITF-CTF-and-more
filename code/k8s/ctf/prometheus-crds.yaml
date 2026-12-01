@@ -1,0 +1,33 @@
+# Prometheus Operator CRDs (ServiceMonitor, PrometheusRule, ...), installed before everything else so
+# Longhorn, Traefik and mariadb-operator (wave -2/0) can create their ServiceMonitors on a fresh cluster.
+# monitoring.yaml installs the operator itself with crds.enabled=false; keep both on the same operator
+# version (prometheus-operator-crds appVersion == kube-prometheus-stack appVersion).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: prometheus-operator-crds
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: prometheus-operator-crds
+    targetRevision: 33.0.2
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      # Never prune CRDs: that would delete every ServiceMonitor/PrometheusRule in the cluster.
+      prune: false
+      selfHeal: true
+    syncOptions:
+      # The CRDs are too large for client-side apply's last-applied annotation.
+      - ServerSideApply=true
+    retry:
+      limit: 10
+      backoff: { duration: 30s, factor: 2, maxDuration: 10m }

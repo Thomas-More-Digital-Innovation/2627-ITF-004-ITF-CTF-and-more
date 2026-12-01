@@ -1,0 +1,194 @@
+# Metrics and alerting: Prometheus, Alertmanager, Grafana, node-exporter and kube-state-metrics.
+#
+#   Grafana       https://grafana.<domain> (route in the ctf-edge chart), or when no domain is set:
+#                   kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
+#                 Login: admin / the grafanaAdminPassword Pulumi output (Secret monitoring/grafana-admin).
+#                 "CTF Platform" dashboard: monitoring-dashboards.yaml. Logs: Explore -> Loki (loki.yaml).
+#   Alerts        CTF rules in monitoring-alerts.yaml, plus the chart's default Kubernetes rules.
+#                 Sent to Discord (webhook URL in Secret monitoring/alertmanager-discord, from the
+#                 CtfCluster:DiscordWebhookUrl setting); everything is also visible in Grafana -> Alerting.
+#   Prometheus    kubectl -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090
+#
+# Targets come from ServiceMonitors anywhere in the cluster: Longhorn and Traefik (their charts),
+# the CTFd Galera cluster (mariadb-operator, ctfd-db.yaml), plus the ones this chart creates.
+# CRDs are installed separately by prometheus-crds.yaml.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kube-prometheus-stack
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: kube-prometheus-stack
+    targetRevision: 94.4.0
+    helm:
+      valuesObject:
+        # Short, stable resource names (kube-prometheus-stack-grafana, ...).
+        fullnameOverride: kube-prometheus-stack
+        crds:
+          enabled: false
+
+        # Talos binds etcd, kube-scheduler, kube-controller-manager and kube-proxy metrics to
+        # localhost, so Prometheus can't scrape them and their "target down" alerts would always fire.
+        # Turning these off also drops their default rules. Enabling them needs a Talos machine
+        # config change (bind-address / listen-metrics-urls) on the control-plane nodes.
+        kubeEtcd: { enabled: false }
+        kubeScheduler: { enabled: false }
+        kubeControllerManager: { enabled: false }
+        kubeProxy: { enabled: false }
+        defaultRules:
+          rules:
+            windows: false
+
+        prometheusOperator:
+          # The admission webhook only validates PrometheusRules. Its certificate patch Job and the
+          # caBundle it writes make ArgoCD report the app as permanently out of sync, so it is off;
+          # the operator's own TLS depends on that certificate.
+          admissionWebhooks:
+            enabled: false
+          tls:
+            enabled: false
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+
+        prometheus:
+          prometheusSpec:
+            # Pick up every ServiceMonitor/PodMonitor/PrometheusRule in the cluster, not only the ones
+            # labelled release=kube-prometheus-stack.
+            serviceMonitorSelectorNilUsesHelmValues: false
+            podMonitorSelectorNilUsesHelmValues: false
+            ruleSelectorNilUsesHelmValues: false
+            probeSelectorNilUsesHelmValues: false
+            scrapeInterval: 30s
+            evaluationInterval: 30s
+            retention: 7d
+            retentionSize: 18GB
+            storageSpec:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: longhorn
+                  accessModes: ["ReadWriteOnce"]
+                  resources:
+                    requests:
+                      storage: 20Gi
+            resources:
+              requests: { cpu: 500m, memory: 2Gi }
+              limits: { memory: 4Gi }
+
+        alertmanager:
+          alertmanagerSpec:
+            # Mounted at /etc/alertmanager/secrets/alertmanager-discord/ (created by the backend's Pulumi
+            # program; the value is empty when no webhook is configured, and sends then fail in the log).
+            secrets:
+              - alertmanager-discord
+            storage:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: longhorn
+                  accessModes: ["ReadWriteOnce"]
+                  resources:
+                    requests:
+                      storage: 1Gi
+            resources:
+              requests: { cpu: 20m, memory: 64Mi }
+              limits: { memory: 256Mi }
+          config:
+            global:
+              resolve_timeout: 5m
+            route:
+              group_by: ["alertname", "namespace"]
+              group_wait: 30s
+              group_interval: 5m
+              repeat_interval: 4h
+              receiver: "null"
+              routes:
+                - receiver: "null"
+                  matchers: ['alertname = "Watchdog"']
+                - receiver: "null"
+                  matchers: ['alertname = "InfoInhibitor"']
+                # The CTF rules (monitoring-alerts.yaml) always go to Discord.
+                - receiver: discord
+                  matchers: ['team = "ctf"']
+                # Critical default rules too, except for player challenge pods: a player crashing their own
+                # instance is not an incident.
+                - receiver: discord
+                  matchers:
+                    - 'severity = "critical"'
+                    - 'namespace != "ctf-challenges"'
+            inhibit_rules:
+              - source_matchers: ['severity = "critical"']
+                target_matchers: ['severity =~ "warning|info"']
+                equal: ["namespace", "alertname"]
+              - source_matchers: ['severity = "warning"']
+                target_matchers: ['severity = "info"']
+                equal: ["namespace", "alertname"]
+              - source_matchers: ['alertname = "InfoInhibitor"']
+                target_matchers: ['severity = "info"']
+                equal: ["namespace"]
+            receivers:
+              - name: "null"
+              - name: discord
+                discord_configs:
+                  - webhook_url_file: /etc/alertmanager/secrets/alertmanager-discord/webhook-url
+                    send_resolved: true
+            templates:
+              - /etc/alertmanager/config/*.tmpl
+
+        grafana:
+          # admin-user / admin-password, created by the backend's Pulumi program.
+          admin:
+            existingSecret: grafana-admin
+          # Dashboards and data sources are provisioned from git, so Grafana needs no volume.
+          defaultDashboardsTimezone: browser
+          # Helm test Pod; not used with ArgoCD.
+          testFramework:
+            enabled: false
+          grafana.ini:
+            analytics:
+              check_for_updates: false
+              check_for_plugin_updates: false
+              reporting_enabled: false
+            news:
+              news_feed_enabled: false
+          additionalDataSources:
+            - name: Loki
+              uid: loki
+              type: loki
+              access: proxy
+              url: http://loki.monitoring.svc.cluster.local:3100
+              jsonData:
+                maxLines: 5000
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { memory: 512Mi }
+
+        kube-state-metrics:
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { memory: 256Mi }
+
+        prometheus-node-exporter:
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { memory: 128Mi }
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # Some bundled dashboard ConfigMaps exceed the client-side apply annotation size limit.
+      - ServerSideApply=true
+    retry:
+      limit: 10
+      backoff: { duration: 30s, factor: 2, maxDuration: 10m }

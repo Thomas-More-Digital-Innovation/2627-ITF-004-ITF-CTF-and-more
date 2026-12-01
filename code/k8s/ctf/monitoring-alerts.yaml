@@ -1,0 +1,152 @@
+# CTF-specific alerts. Every rule here carries team=ctf, which Alertmanager routes to Discord
+# (monitoring.yaml). The chart's default Kubernetes rules still apply; of those only critical ones
+# outside ctf-challenges are sent on.
+#
+# Metric sources: kube-state-metrics (kube_*), node-exporter (node_*), Traefik (traefik_*),
+# mysqld-exporter from mariadb-operator (mysql_*, ctfd-db.yaml) and Longhorn (longhorn_*).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ctf-alerts
+  namespace: monitoring
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  groups:
+    - name: ctf-platform
+      rules:
+        - alert: CTFdDown
+          expr: (sum(kube_deployment_status_replicas_available{namespace="ctf", deployment="ctfd"}) or vector(0)) == 0
+          for: 1m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: CTFd has no running replicas
+            description: Players cannot reach the CTF. Check `kubectl -n ctf get pods -l app.kubernetes.io/name=ctfd`.
+
+        - alert: CTFdDegraded
+          expr: |
+            kube_deployment_status_replicas_available{namespace="ctf", deployment="ctfd"}
+              < kube_deployment_spec_replicas{namespace="ctf", deployment="ctfd"}
+          for: 5m
+          labels: { severity: warning, team: ctf }
+          annotations:
+            summary: "CTFd is running {{ $value }} replica(s), fewer than configured"
+            description: CTFd still serves players but has lost redundancy.
+
+        - alert: CTFdHighErrorRate
+          expr: |
+            sum(rate(traefik_service_requests_total{service=~"ctf-ctfd-web-.*", code=~"5.."}[5m]))
+              / sum(rate(traefik_service_requests_total{service=~"ctf-ctfd-web-.*"}[5m]))
+              > 0.05
+          for: 5m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of CTFd requests fail with 5xx"
+            description: Check the CTFd logs in Grafana (Explore -> Loki, {namespace="ctf", app="ctfd"}).
+
+        - alert: CTFdSlow
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~"ctf-ctfd-web-.*"}[5m]))
+            ) > 2
+          for: 10m
+          labels: { severity: warning, team: ctf }
+          annotations:
+            summary: "CTFd p95 response time is {{ $value | humanizeDuration }}"
+
+        - alert: ChallManagerDown
+          expr: (sum(kube_deployment_status_replicas_available{namespace="ctf", deployment="chall-manager"}) or vector(0)) == 0
+          for: 2m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: chall-manager is down
+            description: Players cannot start or stop challenge instances.
+
+        - alert: ChallengeQuotaNearlyFull
+          expr: |
+            max by (resource) (
+              kube_resourcequota{namespace="ctf-challenges", resourcequota="challenge-quota", type="used"}
+                / on (resource) kube_resourcequota{namespace="ctf-challenges", resourcequota="challenge-quota", type="hard"}
+            ) > 0.9
+          for: 2m
+          labels: { severity: warning, team: ctf }
+          annotations:
+            summary: "Challenge quota {{ $labels.resource }} is {{ $value | humanizePercentage }} used"
+            description: New instances will be refused when it is full (challenge-limits.yaml).
+
+    - name: ctf-data
+      rules:
+        - alert: GaleraNodeLost
+          expr: (count(mysql_global_status_wsrep_local_state{namespace="ctf"} == 4) or vector(0)) < 3
+          for: 2m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: "Only {{ $value }} of 3 CTFd database nodes are synced"
+            description: |
+              The Galera cluster survives one lost node; a second one takes CTFd down.
+              Check `kubectl -n ctf get mariadb ctfd-db` and `kubectl -n ctf get pods -l app.kubernetes.io/instance=ctfd-db`.
+
+        - alert: GaleraClusterSizeLow
+          expr: min(mysql_global_status_wsrep_cluster_size{namespace="ctf"}) < 3
+          for: 2m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: "Galera cluster size is {{ $value }} (expected 3)"
+
+        - alert: RedisDegraded
+          expr: |
+            (sum(kube_statefulset_status_replicas_ready{namespace="ctf", statefulset="redis-node"}) or vector(0)) < 3
+            or
+            (sum(kube_deployment_status_replicas_available{namespace="ctf", deployment="redis-haproxy"}) or vector(0)) < 1
+          for: 2m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: Redis for CTFd has lost a node or its proxy
+            description: Sessions and cache live in Redis (redis.yaml). Check `kubectl -n ctf get pods -l 'app.kubernetes.io/name in (redis-node,redis-haproxy)'`.
+
+        - alert: LonghornVolumeDegraded
+          # longhorn_volume_robustness: 1 healthy, 2 degraded, 3 faulted. A node reboot degrades volumes
+          # for a few minutes while replicas rebuild.
+          expr: longhorn_volume_robustness == 2
+          for: 10m
+          labels: { severity: warning, team: ctf }
+          annotations:
+            summary: "Longhorn volume {{ $labels.volume }} ({{ $labels.pvc_namespace }}/{{ $labels.pvc }}) is degraded"
+            description: Fewer healthy replicas than configured; check the Longhorn UI.
+
+        - alert: LonghornVolumeFaulted
+          expr: longhorn_volume_robustness == 3
+          for: 1m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: "Longhorn volume {{ $labels.volume }} ({{ $labels.pvc_namespace }}/{{ $labels.pvc }}) is faulted"
+            description: No healthy replica left; the workload using it is down.
+
+    - name: ctf-nodes
+      rules:
+        - alert: NodeDiskAlmostFull
+          # Talos: the writable EPHEMERAL partition (/var: containers, logs, Longhorn replicas) is xfs;
+          # the read-only system image is squashfs and always "full", so it is excluded by fstype.
+          expr: |
+            1 - node_filesystem_avail_bytes{fstype=~"xfs|ext4"} / node_filesystem_size_bytes{fstype=~"xfs|ext4"} > 0.8
+          for: 5m
+          labels: { severity: warning, team: ctf }
+          annotations:
+            summary: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} is {{ $value | humanizePercentage }} full"
+
+        - alert: NodeDiskCritical
+          expr: |
+            1 - node_filesystem_avail_bytes{fstype=~"xfs|ext4"} / node_filesystem_size_bytes{fstype=~"xfs|ext4"} > 0.9
+          for: 2m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} is {{ $value | humanizePercentage }} full"
+            description: Kubelet starts evicting pods at 90%.
+
+        - alert: NodeNotReady
+          expr: kube_node_status_condition{condition="Ready", status="true"} == 0
+          for: 2m
+          labels: { severity: critical, team: ctf }
+          annotations:
+            summary: "Node {{ $labels.node }} is not ready"
