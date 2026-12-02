@@ -124,7 +124,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "sum(rate(traefik_service_requests_total{service=~\"ctf-ctfd-web-.*\"}[2m]))",
+              "expr": "sum(rate(traefik_service_requests_total{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\"}[2m]))",
               "instant": true,
               "legendFormat": "",
               "datasource": {
@@ -182,7 +182,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "histogram_quantile(0.95, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"ctf-ctfd-web-.*\"}[5m])))",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\"}[5m])))",
               "instant": true,
               "legendFormat": "",
               "datasource": {
@@ -248,7 +248,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "(sum(rate(traefik_service_requests_total{service=~\"ctf-ctfd-web-.*\", code=~\"5..\"}[5m])) or vector(0)) / sum(rate(traefik_service_requests_total{service=~\"ctf-ctfd-web-.*\"}[5m]))",
+              "expr": "(sum(rate(traefik_service_requests_total{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\", code=~\"5..\"}[5m])) or vector(0)) / sum(rate(traefik_service_requests_total{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\"}[5m]))",
               "instant": true,
               "legendFormat": "",
               "datasource": {
@@ -446,7 +446,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "count(longhorn_volume_robustness != 1) or vector(0)",
+              "expr": "count(longhorn_volume_robustness{state=~\"degraded|faulted\"} == 1) or vector(0)",
               "instant": true,
               "legendFormat": "",
               "datasource": {
@@ -1095,7 +1095,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"ctf-ctfd-web-.*\", code=~\"2..\"}[2m]))",
+              "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\", code=~\"2..\"}[2m]))",
               "legendFormat": "{{code}}",
               "datasource": {
                 "type": "prometheus",
@@ -1104,7 +1104,7 @@ data:
             },
             {
               "refId": "B",
-              "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"ctf-ctfd-web-.*\", code=~\"3..\"}[2m]))",
+              "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\", code=~\"3..\"}[2m]))",
               "legendFormat": "{{code}}",
               "datasource": {
                 "type": "prometheus",
@@ -1113,7 +1113,7 @@ data:
             },
             {
               "refId": "C",
-              "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"ctf-ctfd-web-.*\", code=~\"4..\"}[2m]))",
+              "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\", code=~\"4..\"}[2m]))",
               "legendFormat": "{{code}}",
               "datasource": {
                 "type": "prometheus",
@@ -1122,7 +1122,7 @@ data:
             },
             {
               "refId": "D",
-              "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"ctf-ctfd-web-.*\", code=~\"5..\"}[2m]))",
+              "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\", code=~\"5..\"}[2m]))",
               "legendFormat": "{{code}}",
               "datasource": {
                 "type": "prometheus",
@@ -1174,7 +1174,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "histogram_quantile(0.50, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"ctf-ctfd-web-.*\"}[5m])))",
+              "expr": "histogram_quantile(0.50, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\"}[5m])))",
               "legendFormat": "p50",
               "datasource": {
                 "type": "prometheus",
@@ -1183,7 +1183,7 @@ data:
             },
             {
               "refId": "B",
-              "expr": "histogram_quantile(0.95, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"ctf-ctfd-web-.*\"}[5m])))",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\"}[5m])))",
               "legendFormat": "p95",
               "datasource": {
                 "type": "prometheus",
@@ -1192,7 +1192,7 @@ data:
             },
             {
               "refId": "C",
-              "expr": "histogram_quantile(0.99, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"ctf-ctfd-web-.*\"}[5m])))",
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"ctf-ctfd-[0-9a-f]+@kubernetescrd\"}[5m])))",
               "legendFormat": "p99",
               "datasource": {
                 "type": "prometheus",
@@ -1727,7 +1727,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "longhorn_volume_robustness",
+              "expr": "longhorn_volume_robustness == 1",
               "instant": true,
               "format": "table",
               "datasource": {
@@ -1774,10 +1774,12 @@ data:
                   "namespace": true,
                   "pod": true,
                   "service": true,
-                  "node": true
+                  "node": true,
+                  "Value #A": true
                 },
                 "renameByName": {
-                  "Value #A": "Robustness",
+                  "Value #A": "_hidden",
+                  "state": "Robustness",
                   "Value #B": "Actual size",
                   "Value #C": "Capacity",
                   "pvc_namespace": "Namespace",
@@ -1811,19 +1813,19 @@ data:
                       {
                         "type": "value",
                         "options": {
-                          "0": {
-                            "text": "unknown",
-                            "color": "orange"
+                          "unknown": {
+                            "text": "unknown (detached)",
+                            "color": "blue"
                           },
-                          "1": {
+                          "healthy": {
                             "text": "healthy",
                             "color": "green"
                           },
-                          "2": {
+                          "degraded": {
                             "text": "degraded",
                             "color": "orange"
                           },
-                          "3": {
+                          "faulted": {
                             "text": "faulted",
                             "color": "red"
                           }

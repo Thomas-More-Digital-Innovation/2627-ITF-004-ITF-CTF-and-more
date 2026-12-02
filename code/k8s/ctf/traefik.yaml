@@ -32,6 +32,9 @@ spec:
               enabled: true
             serviceMonitor:
               enabled: true
+              # Keep Traefik's own `service` label (the backend, e.g. ctf-ctfd-<hash>@kubernetescrd)
+              # instead of it being renamed to exported_service by the scrape target's label.
+              honorLabels: true
             # The ServiceMonitor CRD is installed by prometheus-crds.yaml; don't make the chart look it up.
             disableAPICheck: true
   destination:

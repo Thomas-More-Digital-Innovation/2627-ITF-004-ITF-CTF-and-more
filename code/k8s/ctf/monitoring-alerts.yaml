@@ -36,8 +36,8 @@ spec:
 
         - alert: CTFdHighErrorRate
           expr: |
-            sum(rate(traefik_service_requests_total{service=~"ctf-ctfd-web-.*", code=~"5.."}[5m]))
-              / sum(rate(traefik_service_requests_total{service=~"ctf-ctfd-web-.*"}[5m]))
+            sum(rate(traefik_service_requests_total{service=~"ctf-ctfd-[0-9a-f]+@kubernetescrd", code=~"5.."}[5m]))
+              / sum(rate(traefik_service_requests_total{service=~"ctf-ctfd-[0-9a-f]+@kubernetescrd"}[5m]))
               > 0.05
           for: 5m
           labels: { severity: critical, team: ctf }
@@ -48,7 +48,7 @@ spec:
         - alert: CTFdSlow
           expr: |
             histogram_quantile(0.95,
-              sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~"ctf-ctfd-web-.*"}[5m]))
+              sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~"ctf-ctfd-[0-9a-f]+@kubernetescrd"}[5m]))
             ) > 2
           for: 10m
           labels: { severity: warning, team: ctf }
@@ -106,9 +106,10 @@ spec:
             description: Sessions and cache live in Redis (redis.yaml). Check `kubectl -n ctf get pods -l 'app.kubernetes.io/name in (redis-node,redis-haproxy)'`.
 
         - alert: LonghornVolumeDegraded
-          # longhorn_volume_robustness: 1 healthy, 2 degraded, 3 faulted. A node reboot degrades volumes
-          # for a few minutes while replicas rebuild.
-          expr: longhorn_volume_robustness == 2
+          # longhorn_volume_robustness has one series per state (unknown = detached, healthy, degraded,
+          # faulted); the current one is 1. A node reboot degrades volumes for a few minutes while
+          # replicas rebuild.
+          expr: longhorn_volume_robustness{state="degraded"} == 1
           for: 10m
           labels: { severity: warning, team: ctf }
           annotations:
@@ -116,7 +117,7 @@ spec:
             description: Fewer healthy replicas than configured; check the Longhorn UI.
 
         - alert: LonghornVolumeFaulted
-          expr: longhorn_volume_robustness == 3
+          expr: longhorn_volume_robustness{state="faulted"} == 1
           for: 1m
           labels: { severity: critical, team: ctf }
           annotations:
