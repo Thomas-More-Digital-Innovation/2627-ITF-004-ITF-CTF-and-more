@@ -378,10 +378,12 @@ data:
     			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
     		},
     	}
-    	// Deletes challenge Deployments/Services that no instance state (info.json) refers to, e.g. left
-    	// behind when state was lost. chall-manager writes info.json only after the Pulumi run, which
-    	// takes minutes under load, so only objects older than 15 min (> the plugin's 600 s API
-    	// timeout) are touched; at 30 s it deleted instances that were still being created.
+    	// Deletes challenge Deployments/Services that no instance state (info.json) refers to. The
+    	// scenario creates them with raw API calls, so chall-manager's delete (a Pulumi destroy) leaves
+    	// them behind and this is what removes them. chall-manager writes info.json only after the
+    	// Pulumi run, so objects younger than 3 min are left alone: creates took up to 94 s in the
+    	// 50-player load test, and at 30 s this deleted instances still being created. At 15 min the
+    	// orphans of deleted instances piled up and filled the challenge quota.
     	for {
     		time.Sleep(10 * time.Second)
     		active := map[string]bool{}
@@ -425,7 +427,7 @@ data:
     		_ = json.Unmarshal(body, &list)
     		for _, item := range list.Items {
     			id := item.Metadata.Labels["chall-manager.ctfer.io/identity"]
-    			if id != "" && !active[id] && strings.HasPrefix(item.Metadata.Name, "chall-") && time.Since(item.Metadata.CreationTimestamp) > 15*time.Minute {
+    			if id != "" && !active[id] && strings.HasPrefix(item.Metadata.Name, "chall-") && time.Since(item.Metadata.CreationTimestamp) > 3*time.Minute {
     				delDep, _ := http.NewRequest("DELETE", "https://kubernetes.default.svc/apis/apps/v1/namespaces/"+chNS+"/deployments/"+item.Metadata.Name, nil)
     				delDep.Header.Set("Authorization", "Bearer "+string(token))
     				if r, err := cli.Do(delDep); err == nil {
@@ -460,7 +462,7 @@ spec:
   template:
     metadata:
       annotations:
-        ctf.dock/scenario-version: "3"
+        ctf.dock/scenario-version: "4"
       labels:
         app.kubernetes.io/name: chall-manager
         app.kubernetes.io/part-of: ctf-instancer

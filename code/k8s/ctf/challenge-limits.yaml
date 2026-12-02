@@ -1,7 +1,9 @@
 # Caps on the untrusted challenge instances, so they can't starve the nodes.
 #
-# Sized for 6 workers (~47 CPU / ~66 GiB allocatable) and 200 concurrent instances at
+# Sized for 6 workers (~47 CPU / ~66 GiB allocatable) and 250 instance Deployments at
 # 50m/64Mi requested and 500m/512Mi limit each (chall-manager.yaml). Limits are overcommitted.
+# 50 players x 3 instances is 150; the rest is room for Deployments of deleted instances, which
+# the chall-manager reaper only removes after 3 minutes (they filled a 200 quota in the load test).
 #
 # Deployments and Services are capped below pods on purpose: over a pod quota the Deployment is
 # still accepted and the player gets an address that never works, while a rejected Deployment makes
@@ -16,14 +18,14 @@ metadata:
   namespace: ctf-challenges
 spec:
   hard:
-    count/deployments.apps: "200"
-    count/services: "210"
-    services.nodeports: "210"
-    pods: "220"
-    requests.cpu: "12"
-    requests.memory: 16Gi
-    limits.cpu: "110"
-    limits.memory: 110Gi
+    count/deployments.apps: "250"
+    count/services: "260"
+    services.nodeports: "260"
+    pods: "270"
+    requests.cpu: "14"
+    requests.memory: 18Gi
+    limits.cpu: "135"
+    limits.memory: 135Gi
 ---
 apiVersion: v1
 kind: LimitRange
