@@ -1,5 +1,14 @@
 # On-demand per-player/per-team challenge instancer (ctfer-io/chall-manager)
 # Includes a built-in k8s-monopod scenario compiler & reaper sidecar so no registry:2 is needed.
+#
+# Scaling (https://ctfer.io/docs/chall-manager/design/high-availability/): 2-6 replicas, autoscaled on
+# CPU (each instance create/delete runs a Pulumi program). Replicas share:
+#   - the state directory (/tmp/chall-manager: challenges, Pulumi stacks and states) on one RWX
+#     Longhorn volume, chall-manager-state; it also survives restarts now (it used to be an emptyDir,
+#     so a restart forgot every challenge and instance)
+#   - locks in etcd (chall-manager-etcd.yaml)
+# The janitor (expires instances) runs once, as its own Deployment. In the 50-player load test a single
+# replica with a 2-CPU limit sat at 100% CPU and no instance create finished within 6 minutes.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -366,6 +375,10 @@ data:
     			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
     		},
     	}
+    	// Deletes challenge Deployments/Services that no instance state (info.json) refers to, e.g. left
+    	// behind when state was lost. chall-manager writes info.json only after the Pulumi run, which
+    	// takes minutes under load, so only objects older than 15 min (> the plugin's 600 s API
+    	// timeout) are touched; at 30 s it deleted instances that were still being created.
     	for {
     		time.Sleep(10 * time.Second)
     		active := map[string]bool{}
@@ -409,7 +422,7 @@ data:
     		_ = json.Unmarshal(body, &list)
     		for _, item := range list.Items {
     			id := item.Metadata.Labels["chall-manager.ctfer.io/identity"]
-    			if id != "" && !active[id] && strings.HasPrefix(item.Metadata.Name, "chall-") && time.Since(item.Metadata.CreationTimestamp) > 30*time.Second {
+    			if id != "" && !active[id] && strings.HasPrefix(item.Metadata.Name, "chall-") && time.Since(item.Metadata.CreationTimestamp) > 15*time.Minute {
     				delDep, _ := http.NewRequest("DELETE", "https://kubernetes.default.svc/apis/apps/v1/namespaces/"+chNS+"/deployments/"+item.Metadata.Name, nil)
     				delDep.Header.Set("Authorization", "Bearer "+string(token))
     				if r, err := cli.Do(delDep); err == nil {
@@ -434,19 +447,32 @@ metadata:
     app.kubernetes.io/name: chall-manager
     app.kubernetes.io/part-of: ctf-instancer
 spec:
-  replicas: 1
+  # No `replicas`: the HorizontalPodAutoscaler below owns it.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
   selector:
     matchLabels:
       app.kubernetes.io/name: chall-manager
   template:
     metadata:
       annotations:
-        ctf.dock/scenario-version: "2"
+        ctf.dock/scenario-version: "3"
       labels:
         app.kubernetes.io/name: chall-manager
         app.kubernetes.io/part-of: ctf-instancer
     spec:
       serviceAccountName: chall-manager
+      # A pod removed by a scale-down may be in the middle of a Pulumi run; give it time to finish.
+      terminationGracePeriodSeconds: 660
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: { app.kubernetes.io/name: chall-manager }
       initContainers:
         - name: scenario-compiler
           image: ctferio/chall-manager:v0.6.6
@@ -484,6 +510,9 @@ spec:
               value: "none"
             - name: OTEL_LOGS_EXPORTER
               value: "none"
+            # Distributed locks, required with more than one replica.
+            - name: ETCD_ENDPOINT
+              value: chall-manager-etcd.ctf.svc.cluster.local:2379
           ports:
             - name: http
               containerPort: 8080
@@ -492,12 +521,16 @@ spec:
               mountPath: /tmp/chall-manager
             - name: cache
               mountPath: /root/.cache/chall-manager
+          readinessProbe:
+            httpGet: { path: /healthcheck, port: http }
+            periodSeconds: 10
+          # The HPA scales on CPU relative to these requests.
           resources:
             requests:
-              cpu: 200m
-              memory: 256Mi
+              cpu: "1"
+              memory: 512Mi
             limits:
-              cpu: 2000m
+              cpu: "2"
               memory: 2Gi
         - name: scenario-helper
           image: ctferio/chall-manager:v0.6.6
@@ -514,23 +547,9 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
-        - name: janitor
-          image: ctferio/chall-manager-janitor:v0.6.6
-          env:
-            - name: URL
-              value: localhost:8080
-            - name: TICKER
-              value: 1m
-          resources:
-            requests:
-              cpu: 25m
-              memory: 32Mi
-            limits:
-              cpu: 100m
-              memory: 128Mi
       volumes:
         - name: state
-          emptyDir: {}
+          persistentVolumeClaim: { claimName: chall-manager-state }
         - name: cache
           emptyDir: {}
         - name: scenario-src
@@ -552,3 +571,96 @@ spec:
     - name: http
       port: 8080
       targetPort: 8080
+---
+# chall-manager state shared by all replicas (Longhorn serves RWX volumes over NFS).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chall-manager-state
+  namespace: ctf
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: chall-manager
+  namespace: ctf
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: chall-manager
+  # 2 so a start-of-event burst and a lost node are covered before the autoscaler reacts (1-2 min).
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - { type: Pods, value: 2, periodSeconds: 60 }
+    # Slowly: a removed pod may still be running Pulumi for an instance.
+    scaleDown:
+      stabilizationWindowSeconds: 900
+      policies:
+        - { type: Pods, value: 1, periodSeconds: 300 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: chall-manager
+  namespace: ctf
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chall-manager
+---
+# Expires instances past their timeout. One janitor for all replicas, like the official deployment;
+# it calls chall-manager through the Service.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chall-manager-janitor
+  namespace: ctf
+  labels:
+    app.kubernetes.io/name: chall-manager-janitor
+    app.kubernetes.io/part-of: ctf-instancer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chall-manager-janitor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: chall-manager-janitor
+        app.kubernetes.io/part-of: ctf-instancer
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: janitor
+          image: ctferio/chall-manager-janitor:v0.6.6
+          env:
+            - name: URL
+              value: chall-manager.ctf.svc.cluster.local:8080
+            - name: TICKER
+              value: 1m
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
