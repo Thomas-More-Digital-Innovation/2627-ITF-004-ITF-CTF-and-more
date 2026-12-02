@@ -1,5 +1,5 @@
-# Resource metrics API (CPU/memory per pod and node): needed by HorizontalPodAutoscalers
-# (chall-manager, chall-manager.yaml) and gives `kubectl top`.
+# Resource metrics API (CPU/memory per pod and node): `kubectl top`, and needed by any
+# HorizontalPodAutoscaler.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:

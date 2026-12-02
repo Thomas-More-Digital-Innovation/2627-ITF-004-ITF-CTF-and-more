@@ -1,17 +1,17 @@
 # On-demand per-player/per-team challenge instancer (ctfer-io/chall-manager)
 # Includes a built-in k8s-monopod scenario compiler & reaper sidecar so no registry:2 is needed.
 #
-# Scaling (https://ctfer.io/docs/chall-manager/design/high-availability/): 2-6 replicas, autoscaled on
-# CPU (each instance create/delete runs a Pulumi program). Replicas share:
-#   - the state directory (/tmp/chall-manager: challenges, Pulumi stacks and states) on one RWX
-#     Longhorn volume, chall-manager-state; it also survives restarts now (it used to be an emptyDir,
-#     so a restart forgot every challenge and instance)
-#   - locks in etcd (chall-manager-etcd.yaml). Needs v0.6.7 or later: v0.6.6 could leave a challenge
-#     lock held after a failed unlock, which deadlocked chall-manager (fix: ctfer-io/chall-manager#1486).
-#     Stuck locks: scale chall-manager to 0, wait for its etcd leases to expire (60 s), then
-#       kubectl -n ctf exec chall-manager-etcd-0 -- etcdctl del --prefix /chall-manager/
-# The janitor (expires instances) runs once, as its own Deployment. In the 50-player load test a single
-# replica with a 2-CPU limit sat at 100% CPU and no instance create finished within 6 minutes.
+# One replica, scaled vertically. Each instance create/delete runs a Pulumi program, so CPU is what
+# limits it: in the 50-player load test a 2-CPU limit sat at 100% and no create finished in 6 minutes.
+#
+# Not more replicas: that needs etcd locks (https://ctfer.io/docs/chall-manager/design/high-availability/),
+# and with etcd both v0.6.6 and v0.6.7 deadlocked within minutes of light load (replicas holding write
+# locks on different challenges and waiting on each other's). In-process locks never did. So exactly one
+# pod may run at a time: strategy Recreate, no autoscaler.
+#
+# State (/tmp/chall-manager: challenges, Pulumi stacks and states) is on a Longhorn volume,
+# chall-manager-state, so a restart keeps every challenge and instance (it used to be an emptyDir).
+# The janitor (expires instances) runs as its own Deployment.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -450,10 +450,10 @@ metadata:
     app.kubernetes.io/name: chall-manager
     app.kubernetes.io/part-of: ctf-instancer
 spec:
-  # No `replicas`: the HorizontalPodAutoscaler below owns it.
+  # Exactly one: locks are in-process, two pods on the same state would corrupt it (see the top).
+  replicas: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: chall-manager
@@ -466,16 +466,8 @@ spec:
         app.kubernetes.io/part-of: ctf-instancer
     spec:
       serviceAccountName: chall-manager
-      # A pod removed by a scale-down may be in the middle of a Pulumi run; give it time to finish.
+      # A pod being replaced may be in the middle of a Pulumi run; give it time to finish.
       terminationGracePeriodSeconds: 660
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                topologyKey: kubernetes.io/hostname
-                labelSelector:
-                  matchLabels: { app.kubernetes.io/name: chall-manager }
       initContainers:
         - name: scenario-compiler
           image: ctferio/chall-manager:v0.6.7
@@ -513,9 +505,6 @@ spec:
               value: "none"
             - name: OTEL_LOGS_EXPORTER
               value: "none"
-            # Distributed locks, required with more than one replica.
-            - name: ETCD_ENDPOINT
-              value: chall-manager-etcd.ctf.svc.cluster.local:2379
           ports:
             - name: http
               containerPort: 8080
@@ -527,14 +516,14 @@ spec:
           readinessProbe:
             httpGet: { path: /healthcheck, port: http }
             periodSeconds: 10
-          # The HPA scales on CPU relative to these requests.
+          # Workers have 8 cores. Memory reached 1.3 GiB with ~36 creates in flight.
           resources:
             requests:
-              cpu: "1"
-              memory: 512Mi
-            limits:
               cpu: "2"
-              memory: 2Gi
+              memory: 1Gi
+            limits:
+              cpu: "6"
+              memory: 4Gi
         - name: scenario-helper
           image: ctferio/chall-manager:v0.6.7
           command: ["/root/.cache/chall-manager/helper"]
@@ -575,7 +564,8 @@ spec:
       port: 8080
       targetPort: 8080
 ---
-# chall-manager state shared by all replicas (Longhorn serves RWX volumes over NFS).
+# chall-manager state. ReadWriteMany because it was created that way (Longhorn serves RWX over NFS);
+# only one pod mounts it.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -590,48 +580,7 @@ spec:
     requests:
       storage: 5Gi
 ---
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: chall-manager
-  namespace: ctf
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: chall-manager
-  # 2 so a start-of-event burst and a lost node are covered before the autoscaler reacts (1-2 min).
-  minReplicas: 2
-  maxReplicas: 6
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target: { type: Utilization, averageUtilization: 70 }
-  behavior:
-    scaleUp:
-      stabilizationWindowSeconds: 0
-      policies:
-        - { type: Pods, value: 2, periodSeconds: 60 }
-    # Slowly: a removed pod may still be running Pulumi for an instance.
-    scaleDown:
-      stabilizationWindowSeconds: 900
-      policies:
-        - { type: Pods, value: 1, periodSeconds: 300 }
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: chall-manager
-  namespace: ctf
-spec:
-  minAvailable: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: chall-manager
----
-# Expires instances past their timeout. One janitor for all replicas, like the official deployment;
-# it calls chall-manager through the Service.
+# Expires instances past their timeout; calls chall-manager through the Service.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
