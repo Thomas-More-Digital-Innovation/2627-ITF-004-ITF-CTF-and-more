@@ -9,7 +9,8 @@
 # Survives losing any one pod/node. Promoting a new master needs a majority (2 of 3 Sentinels).
 # The password comes from the ctfd-redis Secret, created by the backend's Pulumi program.
 #
-# If a CTFd pod is killed while it is starting an instance, that player's lock can stay behind and
+# If a CTFd pod is killed while it is starting an instance, that player's lock can stay behind (the
+# redis-lock-expiry CronJob at the bottom clears it within ~14 minutes) and
 # they keep getting "instance creation already in progress". Delete the key (<user or team id>_gr):
 #   kubectl -n ctf exec redis-node-0 -c redis -- sh -c 'redis-cli -h redis DEL 42_gr'
 # Which node is master:
@@ -372,6 +373,9 @@ spec:
         # redis-cli from a node, for maintenance
         - podSelector:
             matchLabels: { app.kubernetes.io/name: redis-node }
+        # redis-lock-expiry CronJob below
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: redis-lock-expiry }
       ports:
         - { protocol: TCP, port: 6379 }
 ---
@@ -396,3 +400,59 @@ spec:
             matchLabels: { app.kubernetes.io/name: redis-haproxy }
       ports:
         - { protocol: TCP, port: 6379 }
+---
+# Stale chall-manager plugin locks. The plugin locks each player (<user or team id>_gr) while it
+# creates or deletes an instance, with no expiry. If a CTFd pod dies during that call the lock stays
+# forever: the player gets "instance creation already in progress" on every try, and an admin delete
+# for them hangs (holding a CTFd request and DB connection). This happened to 36 players when CTFd
+# restarted in the 50-player load test.
+#
+# Every 2 minutes this gives any lock without an expiry one of 12 minutes (EXPIRE ... NX: only if it
+# has none, atomically). That is longer than chall-manager's API timeout (600 s), so a create or delete
+# still in progress is never cut short; a stale lock is gone within ~14 minutes.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: redis-lock-expiry
+  namespace: ctf
+spec:
+  schedule: "*/2 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 60
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: redis-lock-expiry }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: expire
+              image: redis:7.4-alpine
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  n=0
+                  for k in $(redis-cli -h redis --scan --pattern '*_gr' --count 1000); do
+                    [ "$(redis-cli -h redis expire "$k" 720 NX)" = 1 ] && n=$((n+1))
+                  done
+                  [ "$n" -gt 0 ] && echo "set a 720 s expiry on $n lock(s)" || true
+              env:
+                - name: REDISCLI_AUTH
+                  valueFrom: { secretKeyRef: { name: ctfd-redis, key: password } }
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: [ALL] }
