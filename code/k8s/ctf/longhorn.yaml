@@ -26,6 +26,14 @@ spec:
         metrics:
           serviceMonitor:
             enabled: true
+        # The chart's longhorn-manager NetworkPolicy (restrictInternalTraffic, on by default) only admits
+        # Longhorn's own pods; let Prometheus reach the metrics port (9500) too.
+        networkPolicies:
+          metricsScrapeSources:
+            - namespaceSelector:
+                matchLabels: { kubernetes.io/metadata.name: monitoring }
+              podSelector:
+                matchLabels: { app.kubernetes.io/name: prometheus }
         persistence:
           defaultClass: true
           defaultClassReplicaCount: 3
