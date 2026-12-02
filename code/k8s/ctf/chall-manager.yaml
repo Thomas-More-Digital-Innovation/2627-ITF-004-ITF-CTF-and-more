@@ -6,7 +6,10 @@
 #   - the state directory (/tmp/chall-manager: challenges, Pulumi stacks and states) on one RWX
 #     Longhorn volume, chall-manager-state; it also survives restarts now (it used to be an emptyDir,
 #     so a restart forgot every challenge and instance)
-#   - locks in etcd (chall-manager-etcd.yaml)
+#   - locks in etcd (chall-manager-etcd.yaml). Needs v0.6.7 or later: v0.6.6 could leave a challenge
+#     lock held after a failed unlock, which deadlocked chall-manager (fix: ctfer-io/chall-manager#1486).
+#     Stuck locks: scale chall-manager to 0, wait for its etcd leases to expire (60 s), then
+#       kubectl -n ctf exec chall-manager-etcd-0 -- etcdctl del --prefix /chall-manager/
 # The janitor (expires instances) runs once, as its own Deployment. In the 50-player load test a single
 # replica with a 2-CPU limit sat at 100% CPU and no instance create finished within 6 minutes.
 apiVersion: v1
@@ -475,7 +478,7 @@ spec:
                   matchLabels: { app.kubernetes.io/name: chall-manager }
       initContainers:
         - name: scenario-compiler
-          image: ctferio/chall-manager:v0.6.6
+          image: ctferio/chall-manager:v0.6.7
           command:
             - /bin/sh
             - -ce
@@ -500,7 +503,7 @@ spec:
               mountPath: /root/.cache/chall-manager
       containers:
         - name: chall-manager
-          image: ctferio/chall-manager:v0.6.6
+          image: ctferio/chall-manager:v0.6.7
           env:
             - name: OCI_INSECURE
               value: "true"
@@ -533,7 +536,7 @@ spec:
               cpu: "2"
               memory: 2Gi
         - name: scenario-helper
-          image: ctferio/chall-manager:v0.6.6
+          image: ctferio/chall-manager:v0.6.7
           command: ["/root/.cache/chall-manager/helper"]
           volumeMounts:
             - name: state
@@ -651,7 +654,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: janitor
-          image: ctferio/chall-manager-janitor:v0.6.6
+          image: ctferio/chall-manager-janitor:v0.6.7
           env:
             - name: URL
               value: chall-manager.ctf.svc.cluster.local:8080
