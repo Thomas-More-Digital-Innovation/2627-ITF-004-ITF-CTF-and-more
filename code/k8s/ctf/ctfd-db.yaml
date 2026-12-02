@@ -75,3 +75,33 @@ spec:
       generate: true
     serviceMonitor:
       interval: 30s
+---
+# The `ctfd` database user. mariadb-operator creates this User from `username` above with a fixed
+# limit of 20 simultaneous connections, which the MariaDB resource cannot change. That limit took
+# CTFd down in the 50-player load test: each request that starts a challenge instance keeps its DB
+# connection for the 20-30 s chall-manager needs, the healthcheck then failed and both pods restarted.
+#
+# Same name and spec as the operator's User, so this only raises maxUserConnections; the operator
+# creates it once and does not reset it. Budget: CTFd's pool is at most 25 per pod (5 + 20 overflow),
+# so 50 for 2 replicas and 75 during a rolling update; MariaDB's max_connections is 151 in total.
+#
+# Never prune or delete this from ArgoCD: deleting the User drops the database user CTFd logs in with.
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: User
+metadata:
+  name: ctfd-db-user
+  namespace: ctf
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,SkipDryRunOnMissingResource=true
+spec:
+  mariaDbRef:
+    name: ctfd-db
+    namespace: ctf
+    waitForIt: false
+  name: ctfd
+  host: "%"
+  passwordSecretKeyRef:
+    name: ctfd-db
+    key: password
+  maxUserConnections: 100
