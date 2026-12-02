@@ -1,8 +1,21 @@
 {{- if and .Values.grafana.enabled .Values.domain }}
-{{- $host := printf "%s.%s" .Values.grafana.subdomain .Values.domain }}
+{{- $host := include "ctf-edge.grafanaHost" . }}
 # Grafana on {{ $host }}. Grafana's own login protects it (admin password: the grafanaAdminPassword
 # Pulumi output). The Service lives in another namespace, which Traefik allows (allowCrossNamespace).
 {{- if include "ctf-edge.tls" . }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: grafana-tls
+  namespace: {{ .Release.Namespace }}
+spec:
+  secretName: grafana-tls
+  issuerRef:
+    kind: ClusterIssuer
+    name: {{ include "ctf-edge.issuer" . }}
+  dnsNames:
+    - {{ $host | quote }}
+---
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
@@ -37,7 +50,7 @@ spec:
           namespace: {{ .Values.grafana.namespace }}
           port: {{ .Values.grafana.port }}
   tls:
-    secretName: ctf-tls
+    secretName: grafana-tls
 {{- else }}
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute

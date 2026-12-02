@@ -1,6 +1,7 @@
 # Metrics and alerting: Prometheus, Alertmanager, Grafana, node-exporter and kube-state-metrics.
 #
-#   Grafana       https://grafana.<domain> (route in the ctf-edge chart), or when no domain is set:
+#   Grafana       https://grafana.<root domain> (ctf.example.com -> grafana.example.com; route in the
+#                 ctf-edge chart), or when no domain is set:
 #                   kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
 #                 Login: admin / the grafanaAdminPassword Pulumi output (Secret monitoring/grafana-admin).
 #                 "CTF Platform" dashboard: monitoring-dashboards.yaml. Logs: Explore -> Loki (loki.yaml).

@@ -21,6 +21,9 @@ spec:
               name: cloudflare-api-token
               key: api-token
         selector:
+          # The CTF domain and its parent (Grafana lives on grafana.<root domain>), same Cloudflare zone.
           dnsZones:
-            - {{ .Values.domain | quote }}
+            {{- range (list .Values.domain (include "ctf-edge.rootDomain" .) | uniq) }}
+            - {{ . | quote }}
+            {{- end }}
 {{- end }}
