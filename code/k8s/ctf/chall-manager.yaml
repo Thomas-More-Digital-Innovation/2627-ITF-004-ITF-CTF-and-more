@@ -10,7 +10,11 @@
 # pod may run at a time: strategy Recreate, no autoscaler.
 #
 # State (/tmp/chall-manager: challenges, Pulumi stacks and states) is on a Longhorn volume,
-# chall-manager-state, so a restart keeps every challenge and instance (it used to be an emptyDir).
+# chall-manager-state-rwo, so a restart keeps every challenge and instance (it used to be an emptyDir).
+# It must be ReadWriteOnce: Longhorn serves RWX over NFS, and there deleting an instance folder
+# sometimes failed ("directory not empty", NFS silly-rename while the files were still open). The
+# half-deleted folder was then handed to the next player as a pool instance (create 500, GET 404)
+# and made the janitor fail on every tick (2-3 Dec load tests).
 # The janitor (expires instances) runs as its own Deployment.
 apiVersion: v1
 kind: ServiceAccount
@@ -371,6 +375,30 @@ data:
     	_ = http.ListenAndServe("127.0.0.1:5000", nil)
     }
 
+    // A create writes the instance folder's claim file first and info.json only after its Pulumi run.
+    // When that run fails, the folder stays behind without info.json, and the janitor then fails on
+    // every tick ("reading challenges: Instance not found") and expires nothing: one failed create in
+    // the 2 Dec load test stopped it for 20 h. Such folders are removed once they cannot be a create
+    // still in progress (10 min; creates took up to 99 s under full load). The leftover Deployment
+    // and Service of that create are removed by the reaper below.
+    func removeBrokenInstances() {
+    	dirs, _ := filepath.Glob("/tmp/chall-manager/chall/*/instance/*")
+    	for _, dir := range dirs {
+    		if _, err := os.Stat(filepath.Join(dir, "info.json")); !os.IsNotExist(err) {
+    			continue
+    		}
+    		st, err := os.Stat(dir)
+    		if err != nil || !st.IsDir() || time.Since(st.ModTime()) < 10*time.Minute {
+    			continue
+    		}
+    		if err := os.RemoveAll(dir); err != nil {
+    			fmt.Printf("removing broken instance %s: %v\n", dir, err)
+    		} else {
+    			fmt.Printf("removed broken instance %s (no info.json for 10 min)\n", dir)
+    		}
+    	}
+    }
+
     func reaperLoop() {
     	cli := &http.Client{
     		Timeout: 10 * time.Second,
@@ -386,6 +414,7 @@ data:
     	// orphans of deleted instances piled up and filled the challenge quota.
     	for {
     		time.Sleep(10 * time.Second)
+    		removeBrokenInstances()
     		active := map[string]bool{}
     		_ = filepath.Walk("/tmp/chall-manager", func(path string, info os.FileInfo, err error) error {
     			if err == nil && info != nil && info.Name() == "info.json" {
@@ -462,7 +491,7 @@ spec:
   template:
     metadata:
       annotations:
-        ctf.dock/scenario-version: "4"
+        ctf.dock/scenario-version: "5"
       labels:
         app.kubernetes.io/name: chall-manager
         app.kubernetes.io/part-of: ctf-instancer
@@ -495,6 +524,26 @@ spec:
               mountPath: /scenario
             - name: cache
               mountPath: /root/.cache/chall-manager
+        # One-time move from the old RWX (NFS) volume to the RWO one; does nothing once copied.
+        # Remove together with the old-state volume and the chall-manager-state PVC afterwards.
+        - name: migrate-state
+          image: ctferio/chall-manager:v0.6.7
+          command:
+            - /bin/sh
+            - -ce
+            - |
+              if [ -e /new/.migrated-from-rwx ]; then echo "already migrated"; exit 0; fi
+              for d in /old/*; do
+                [ -e "$d" ] && [ "$(basename "$d")" != lost+found ] && cp -a "$d" /new/
+              done
+              touch /new/.migrated-from-rwx
+              echo "copied: $(ls /new)"
+          volumeMounts:
+            - name: old-state
+              mountPath: /old
+              readOnly: true
+            - name: state
+              mountPath: /new
       containers:
         - name: chall-manager
           image: ctferio/chall-manager:v0.6.7
@@ -543,7 +592,9 @@ spec:
               memory: 128Mi
       volumes:
         - name: state
-          persistentVolumeClaim: { claimName: chall-manager-state }
+          persistentVolumeClaim: { claimName: chall-manager-state-rwo }
+        - name: old-state
+          persistentVolumeClaim: { claimName: chall-manager-state, readOnly: true }
         - name: cache
           emptyDir: {}
         - name: scenario-src
@@ -566,8 +617,22 @@ spec:
       port: 8080
       targetPort: 8080
 ---
-# chall-manager state. ReadWriteMany because it was created that way (Longhorn serves RWX over NFS);
-# only one pod mounts it.
+# chall-manager state (see the top for why ReadWriteOnce).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chall-manager-state-rwo
+  namespace: ctf
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 5Gi
+---
+# Old RWX (NFS) state volume, only read by the migrate-state init container. Delete after the move.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
