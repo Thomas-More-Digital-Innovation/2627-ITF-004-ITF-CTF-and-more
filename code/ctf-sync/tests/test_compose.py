@@ -86,14 +86,17 @@ class ParseCompose(unittest.TestCase):
         self.assertEqual(services[0].name, "app1")
 
     def test_image_reuse_normalizes_refs(self):
-        doc = ("services:\n  web: {build: ., image: chall-app, ports: ['80']}\n"
-               "  a: {image: 'chall-app:latest'}\n  b: {image: docker.io/library/chall-app}\n  c: {image: 'chall-app:2'}\n")
-        _, a, b, c = parse_compose(doc)[0]
-        self.assertEqual([x.image_of for x in (a, b, c)], ["web", "web", ""])
+        refs = {"chall-app:latest": "web", "docker.io/library/chall-app": "web",
+                "library/chall-app": "web", "chall-app:2": ""}
+        for ref, want in refs.items():
+            doc = f"services:\n  web: {{build: ., image: chall-app, ports: ['80']}}\n  w: {{image: '{ref}'}}\n"
+            _, w = parse_compose(doc)[0]
+            self.assertEqual(w.image_of, want, ref)
 
     def test_numeric_service_name_rejected(self):
         # Resolvers read an all-digit name as an IP address, so hostAliases can't make it resolve.
         self.assertRejected("services:\n  123: {image: x, ports: ['80']}\n", "service name '123'")
+        self.assertRejected('services:\n  "web\\n": {image: x, ports: ["80"]}\n', "service name")
 
     def test_extension_fields_ignored(self):
         doc = ("x-base: &base\n  image: x\n  environment: {A: '1'}\n"

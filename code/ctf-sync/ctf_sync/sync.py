@@ -22,7 +22,6 @@ import hashlib
 import json
 import posixpath
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -194,6 +193,10 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
             log(f"[!] {rel_path}: {c.error}")
             dynamic.append(c)
             continue
+        if c.command is not None and not isinstance(c.command, list):
+            # A string was always ignored (the scenario only decodes a list); keep it that way.
+            log(f"[*] {c.name}: deploy.command must be a list, ignored")
+            c.command = None
         if c.compose:
             for k in ("command", "port", "context", "dockerfile"):
                 if k in deploy:
@@ -219,7 +222,8 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
 def load_compose(c: Challenge) -> None:
     """Fills c.services from the compose file; c.image/c.port become the exposed service's."""
     compose_path = posixpath.normpath(str(c.compose))
-    if compose_path == ".." or compose_path.startswith("../") or posixpath.isabs(compose_path):
+    if compose_path == ".." or compose_path.startswith("../") or posixpath.isabs(compose_path) \
+            or not (c.dir / compose_path).resolve().is_relative_to(c.dir.resolve()):
         raise ComposeError("deploy.compose must be inside the challenge directory")
     c.services, warnings = parse_compose((c.dir / compose_path).read_text(), compose_path, c.expose)
     for w in warnings:
@@ -327,8 +331,7 @@ def register(api: CtfdApi, c: Challenge, existing: dict | None) -> None:
     if c.services:
         additional["services"] = json.dumps([s.to_scenario() for s in c.services])
     elif c.command:
-        cmd = shlex.split(c.command) if isinstance(c.command, str) else [str(x) for x in c.command]
-        additional["command"] = json.dumps(cmd)
+        additional["command"] = json.dumps([str(x) for x in c.command])
     if c.dynamic_flag:
         additional["dynamic_flag"] = "true"
         additional["flag_prefix"] = c.flag_prefix or c.slug.replace("-", "_")

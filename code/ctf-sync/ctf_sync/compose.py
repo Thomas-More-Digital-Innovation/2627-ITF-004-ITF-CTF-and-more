@@ -19,9 +19,9 @@ Each instance runs all services as containers of ONE pod. Every service name res
     therefore don't work: seed from the app or the db image instead. `restart: "no"` and
     `on-failure` are rejected, but a one-shot service without `restart:` cannot be detected;
   - service names must not be all digits (resolvers read `123` as an IP address);
-  - Kubernetes expands `$(NAME)` in command, args and env values when NAME is an env var of the
-    container (e.g. `$(FLAG)`); compose leaves it to the shell. Avoid `$(VAR)`-style shell
-    substitution of such names;
+  - Kubernetes expands `$(NAME)` in command and args when NAME is an env var of the container
+    (e.g. `$(FLAG)`); compose leaves it to the shell. Avoid `$(VAR)`-style shell substitution
+    of such names. (In env values it stays literal for FLAG, which is always set last.);
   - the exposed service gets 50m / 64Mi requested and 500m / 512Mi as limit, the others
     25m / 32Mi and 250m / 512Mi (the memory limit is not halved: MySQL/MariaDB need ~400Mi idle);
   - only TCP ports.
@@ -194,7 +194,7 @@ def _container_ports(svc: str, spec: dict) -> list[int]:
 
 def _image_ref(ref: str) -> str:
     """Normalized image reference, so `myapp`, `myapp:latest` and `docker.io/library/myapp` match."""
-    for prefix in ("docker.io/library/", "index.docker.io/library/", "docker.io/", "index.docker.io/"):
+    for prefix in ("docker.io/library/", "index.docker.io/library/", "docker.io/", "index.docker.io/", "library/"):
         if ref.startswith(prefix):
             ref = ref[len(prefix):]
             break
@@ -267,7 +267,7 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
 
     for name, spec in specs.items():
         spec = spec or {}
-        if not DNS_LABEL.match(name) or name.isdigit():
+        if not DNS_LABEL.fullmatch(name) or name.isdigit():
             raise ComposeError(f"service name '{name}' must be lowercase letters, digits and '-' "
                                "(it becomes a container name and a hostname)")
         if not isinstance(spec, dict):
