@@ -7,7 +7,7 @@ file instead of a single Dockerfile:
       compose: docker-compose.yml   # relative to the challenge directory
       expose: web                   # service players connect to; optional if only one has `ports`
       protocol: http                # http | tcp | ssh, as for single-container challenges
-      dynamic_flag: true            # the flag env var is set in every service
+      dynamic_flag: true            # see below for which services get the flag
 
 Each instance runs all services as containers of ONE pod. Every service name resolves to
 127.0.0.1 (hostAliases), so `db:5432` works as it does under compose. Consequences:
@@ -21,6 +21,13 @@ Each instance runs all services as containers of ONE pod. Every service name res
     25m / 32Mi and 250m / 512Mi (the memory limit is not halved: MySQL/MariaDB need ~400Mi idle);
   - only TCP ports.
 
+With dynamic_flag, the flag env var (FLAG) goes only to the services that list it in their
+`environment` (any placeholder value, e.g. `FLAG: placeholder`), so a web service does not leak
+a flag the db holds; when no service lists it, every service gets it.
+
+Services with only `image:` are pulled by the nodes from their (public) registry when an instance
+starts; the sync does not check that they exist, so a typo shows up as ImagePullBackOff.
+
 Supported per service: build (string or context/dockerfile), image, command, entrypoint,
 environment, ports, expose, restart (always / unless-stopped only). Ignored: depends_on,
 container_name, healthcheck.
@@ -29,7 +36,8 @@ A service with `image: X` and no `build` runs the image another service builds w
 config) are ignored. Anything else
 (volumes, networks, privileged, cap_add, ...) is rejected, as are top-level volumes/networks, so
 a challenge never silently runs differently than its compose file says. `${VAR}` interpolation
-is not done, so values containing `${` are rejected. Scalars are read as compose (YAML 1.2) reads them: `- 22:22` is the string "22:22",
+is not done, so values using it (`${VAR}`, `$VAR`) are rejected; `$$` is a literal `$`, as in
+compose (Kubernetes reduces `$$` to `$` the same way). Scalars are read as compose (YAML 1.2) reads them: `- 22:22` is the string "22:22",
 not the YAML 1.1 base-60 integer 1342, and `on`/`yes` stay strings.
 """
 import posixpath
@@ -101,8 +109,18 @@ def _scalar(v) -> str:
 
 
 def _no_interpolation(value: str, what: str) -> str:
-    if "${" in value:
-        raise ComposeError(f"{what}: ${{...}} variable interpolation is not supported")
+    """Rejects compose variable references ($VAR, ${VAR}); `$$` is an escaped `$`."""
+    i = 0
+    while i < len(value):
+        if value[i] == "$":
+            nxt = value[i + 1:i + 2]
+            if nxt == "$":
+                i += 2
+                continue
+            if nxt == "{" or nxt == "_" or nxt.isalpha():
+                raise ComposeError(f"{what}: variable interpolation ({value[i:i + 12]!r}...) is not "
+                                   "supported; write $$ for a literal $")
+        i += 1
     return value
 
 
@@ -191,6 +209,8 @@ def _build(svc: str, value, compose_dir: str) -> tuple[str, str]:
     dockerfile = posixpath.normpath(str(dockerfile))
     if _escapes(dockerfile):
         raise ComposeError(f"service '{svc}': build.dockerfile must be inside the build context")
+    _no_interpolation(ctx, f"service '{svc}': build.context")
+    _no_interpolation(dockerfile, f"service '{svc}': build.dockerfile")
     return ctx, dockerfile
 
 
@@ -252,12 +272,12 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
             if spec.get("image"):
                 built[str(spec["image"])] = name
         elif spec.get("image"):
-            svc.image = str(spec["image"])
+            svc.image = _no_interpolation(str(spec["image"]), f"service '{name}': image")
         else:
             raise ComposeError(f"service '{name}' needs build or image")
-        if "entrypoint" in spec:
+        if spec.get("entrypoint") is not None:
             svc.command = _cmd(spec["entrypoint"], f"service '{name}': entrypoint")
-        if "command" in spec:
+        if spec.get("command") is not None:
             svc.args = _cmd(spec["command"], f"service '{name}': command")
 
         ports[name] = _container_ports(name, spec)

@@ -236,6 +236,28 @@ data:
     	return c
     }
 
+    // The dynamic flag goes to the services that list flagEnv in their env (so a web service
+    // doesn't leak a flag only the db should hold); if none does, to every service.
+    func buildContainers(services []service, flagEnv, flag string) ([]map[string]any, []string) {
+    	scoped := false
+    	for _, s := range services {
+    		if _, ok := s.Env[flagEnv]; ok {
+    			scoped = true
+    		}
+    	}
+    	containers := []map[string]any{}
+    	hostnames := []string{}
+    	for _, s := range services {
+    		f := flag
+    		if _, ok := s.Env[flagEnv]; scoped && !ok {
+    			f = ""
+    		}
+    		containers = append(containers, newContainer(s, flagEnv, f))
+    		hostnames = append(hostnames, s.Name)
+    	}
+    	return containers, hostnames
+    }
+
     func main() {
     	pulumi.Run(func(ctx *pulumi.Context) error {
     		cfg := config.New(ctx, "k8s-monopod")
@@ -306,13 +328,7 @@ data:
     			}
     			services = []service{s}
     		}
-    		// Every container gets the dynamic flag: any service may be the one that hands it out.
-    		containers := []map[string]any{}
-    		hostnames := []string{}
-    		for _, s := range services {
-    			containers = append(containers, newContainer(s, flagEnv, dynamicFlag))
-    			hostnames = append(hostnames, s.Name)
-    		}
+    		containers, hostnames := buildContainers(services, flagEnv, dynamicFlag)
 
     		name := fmt.Sprintf("chall-%s", id)
     		labels := map[string]string{

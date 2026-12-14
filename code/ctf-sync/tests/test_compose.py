@@ -109,6 +109,20 @@ class ParseCompose(unittest.TestCase):
         services, _ = parse_compose("services:\n  a: {image: x, expose: ['9000']}\n", expose="a")
         self.assertEqual(services[0].port, 9000)
 
+    def test_dollar_escapes_and_shell_substitution_allowed(self):
+        doc = ("services:\n  a:\n    image: x\n    ports: [80]\n    command: [sh, -c, 'echo $$HOME $(date) costs 5$']\n"
+               "    environment: {P: 'pa$$word'}\n    entrypoint: null\n")
+        (s,), _ = parse_compose(doc)
+        self.assertEqual((s.args[2], s.env["P"], s.command), ("echo $$HOME $(date) costs 5$", "pa$$word", None))
+
+    def test_interpolation_rejected_everywhere(self):
+        for doc in ["services:\n  a: {image: x, ports: [80], environment: {U: 'postgres://$DB_PASS@db'}}\n",
+                    "services:\n  a: {image: 'postgres:${PG_TAG:-16}', ports: [80]}\n",
+                    "services:\n  a: {build: '$CTX', ports: [80]}\n",
+                    "services:\n  a: {image: x, ports: [80], command: 'echo $_X'}\n",
+                    "services:\n  a: {image: x, ports: [80], command: 'echo $$$X'}\n"]:
+            self.assertRejected(doc, "interpolation")
+
     def assertRejected(self, doc, fragment, **kw):
         with self.assertRaises(ComposeError) as cm:
             parse_compose(doc, **kw)
