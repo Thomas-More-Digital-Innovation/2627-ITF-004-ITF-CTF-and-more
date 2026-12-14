@@ -124,6 +124,24 @@ class ParseCompose(unittest.TestCase):
         (s,), _ = parse_compose(doc)
         self.assertEqual((s.args[2], s.env["P"], s.command), ("echo $$HOME $(date) costs 5$", "pa$$word", None))
 
+    def test_env_values(self):
+        doc = ("services:\n  a:\n    image: x\n    ports: [80]\n"
+               "    environment: {T: 2024-01-01t10:00:00Z, D: 2024-01-01, P: 'a$$(b)', SEP: =}\n")
+        (s,), _ = parse_compose(doc)
+        self.assertEqual(s.env, {"T": "2024-01-01t10:00:00Z", "D": "2024-01-01", "P": "a$$(b)", "SEP": "="})
+        self.assertRejected("services:\n  a: {image: x, ports: [80], environment: {U: 'x://$(PASS)@db'}}\n", "expanded by Kubernetes")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], environment: {O: [a, b]}}\n", "single value")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], environment: ['=v']}\n", "name '' is invalid")
+
+    def test_unbalanced_quote_names_the_field(self):
+        self.assertRejected("services:\n  a: {image: x, ports: [80], command: \"echo 'hi\"}\n",
+                            "service 'a': command: No closing quotation")
+
+    def test_unpublished_ports_warned(self):
+        doc = "services:\n  web: {image: x, ports: ['80']}\n  admin: {image: y, ports: ['8081']}\n"
+        _, warnings = parse_compose(doc, expose="web")
+        self.assertEqual(warnings, ["service 'admin': ports are not published, only 'web' is reachable"])
+
     def test_interpolation_rejected_everywhere(self):
         for doc in ["services:\n  a: {image: x, ports: [80], environment: {U: 'postgres://$DB_PASS@db'}}\n",
                     "services:\n  a: {image: 'postgres:${PG_TAG:-16}', ports: [80]}\n",

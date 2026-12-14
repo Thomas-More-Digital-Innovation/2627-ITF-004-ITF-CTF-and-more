@@ -198,10 +198,14 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
             log(f"[!] {rel_path}: {c.error}")
             dynamic.append(c)
             continue
-        if c.command is not None and not isinstance(c.command, list):
-            # A string was always ignored (the scenario only decodes a list); keep it that way.
-            log(f"[*] {c.name}: deploy.command must be a list, ignored")
+        if c.command is not None and not (isinstance(c.command, list)
+                                          and all(isinstance(x, str) for x in c.command)):
+            # The scenario only ever used a list of strings (anything else failed its decode and
+            # was dropped); keep that, but say so.
+            log(f"[*] {c.name}: deploy.command must be a list of strings (quote numbers), ignored")
             c.command = None
+        if c.expose and not c.compose:
+            log(f"[*] {c.name}: deploy.expose is ignored without deploy.compose")
         if c.compose:
             for k in ("command", "port", "context", "dockerfile"):
                 if k in deploy:
@@ -230,6 +234,9 @@ def check_contained(c: Challenge) -> None:
     symlink (`web -> /`) would otherwise send the sync pod's files (tokens!) to buildkit."""
     root = c.dir.resolve()
     for j in c.builds:
+        if j.context_dir.is_symlink():
+            # git hashes the link, not its target, so edits behind it would never rebuild.
+            raise ComposeError(f"build context {j.context_dir.relative_to(c.dir)} is a symlink")
         for path in (j.context_dir, j.context_dir / j.dockerfile):
             if not path.resolve().is_relative_to(root):
                 raise ComposeError(f"{path.relative_to(c.dir)} resolves outside the challenge directory")
@@ -314,6 +321,8 @@ def build_missing(challenges: list[Challenge]) -> list[Challenge]:
     todo = []
     for c in valid:
         for j in c.builds:
+            if c.path in failed:
+                break
             try:
                 present = image_exists(j.image)
             except Exception as e:  # noqa: BLE001 - a registry hiccup fails only this challenge
@@ -332,7 +341,7 @@ def build_missing(challenges: list[Challenge]) -> list[Challenge]:
                 if ok:
                     log(f"[+] Built {j.image}")
                 else:
-                    failed.add(j.challenge.path)
+                    failed.add(j.challenge.path)  # its other builds still finish; harmless
                     tail = "\n".join(output.splitlines()[-40:])
                     log(f"[!] Build FAILED for {j.challenge.name} ({j.image}):\n{tail}\n---")
     return [c for c in valid if c.path not in failed]
@@ -347,7 +356,7 @@ def register(api: CtfdApi, c: Challenge, existing: dict | None) -> None:
     if c.services:
         additional["services"] = json.dumps([s.to_scenario() for s in c.services])
     elif c.command:
-        additional["command"] = json.dumps([str(x) for x in c.command])
+        additional["command"] = json.dumps(c.command)
     if c.dynamic_flag:
         additional["dynamic_flag"] = "true"
         additional["flag_prefix"] = c.flag_prefix or c.slug.replace("-", "_")

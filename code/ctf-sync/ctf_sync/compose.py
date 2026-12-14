@@ -71,8 +71,9 @@ class _Loader(yaml.SafeLoader):
 
 
 _INT, _BOOL, _TIME = "tag:yaml.org,2002:int", "tag:yaml.org,2002:bool", "tag:yaml.org,2002:timestamp"
+_VALUE = "tag:yaml.org,2002:value"  # YAML 1.1 `=`, which SafeLoader cannot even construct
 _Loader.yaml_implicit_resolvers = {  # YAML 1.2 has no implicit timestamps either
-    first: [(tag, rx) for tag, rx in resolvers if tag not in (_INT, _BOOL, _TIME)]
+    first: [(tag, rx) for tag, rx in resolvers if tag not in (_INT, _BOOL, _TIME, _VALUE)]
     for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
 _Loader.add_implicit_resolver(_INT, re.compile(r"^[-+]?(0|[1-9][0-9]*)$"), list("-+0123456789"))
@@ -135,7 +136,10 @@ def _no_interpolation(value: str, what: str, env: bool = False) -> str:
 
 def _cmd(value, what: str) -> list[str]:
     if isinstance(value, str):
-        cmd = shlex.split(value)
+        try:
+            cmd = shlex.split(value)
+        except ValueError as e:
+            raise ComposeError(f"{what}: {e}")
     elif isinstance(value, list) and all(isinstance(v, (str, int, float)) for v in value):
         cmd = [_scalar(v) for v in value]
     else:
@@ -166,6 +170,8 @@ def _env(value, svc: str) -> dict[str, str]:
                                "(values from the host environment are not supported)")
         if not isinstance(v, (str, int, float, bool)):
             raise ComposeError(f"service '{svc}': environment {k} must be a single value")
+        if not str(k) or "=" in str(k):
+            raise ComposeError(f"service '{svc}': environment name {str(k)!r} is invalid")
         env[str(k)] = _no_interpolation(_scalar(v), f"service '{svc}': environment {k}", env=True)
     return env
 
