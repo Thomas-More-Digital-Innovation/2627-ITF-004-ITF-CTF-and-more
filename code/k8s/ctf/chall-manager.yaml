@@ -183,6 +183,12 @@ data:
     }
 
     func newContainer(s service, flagEnv, flag string) map[string]any {
+    	// Services players don't connect to (a compose challenge's database, ...) request less, so
+    	// multi-container instances use up the namespace's requests quota less quickly.
+    	requests := map[string]any{"cpu": "50m", "memory": "64Mi"}
+    	if s.Port == 0 {
+    		requests = map[string]any{"cpu": "25m", "memory": "32Mi"}
+    	}
     	c := map[string]any{
     		"name":            s.Name,
     		"image":           s.Image,
@@ -194,7 +200,7 @@ data:
     			"capabilities": map[string]any{"drop": []string{"NET_RAW", "MKNOD"}},
     		},
     		"resources": map[string]any{
-    			"requests": map[string]any{"cpu": "50m", "memory": "64Mi"},
+    			"requests": requests,
     			"limits":   map[string]any{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
     		},
     	}
@@ -282,8 +288,11 @@ data:
 
     		var services []service
     		if svcStr := add["services"]; svcStr != "" {
-    			if err := json.Unmarshal([]byte(svcStr), &services); err != nil || len(services) == 0 {
+    			if err := json.Unmarshal([]byte(svcStr), &services); err != nil {
     				return fmt.Errorf("invalid services: %v", err)
+    			}
+    			if len(services) == 0 {
+    				return fmt.Errorf("services list is empty")
     			}
     		} else {
     			s := service{Name: "chall", Image: image, Port: port}

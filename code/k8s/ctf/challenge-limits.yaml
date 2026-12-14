@@ -5,8 +5,10 @@
 # 50 players x 3 instances is 150; the rest is room for Deployments of deleted instances, which
 # the chall-manager reaper only removes after 3 minutes (they filled a 200 quota in the load test).
 # A compose-based challenge (deploy.compose, up to 4 services) is still one Deployment, Service and
-# pod per instance, but every service is a container with its own 50m/64Mi request and 500m/512Mi
-# limit, so heavy use of them reaches the cpu/memory quotas before the Deployment count.
+# pod per instance, but every service is a container with its own 500m/512Mi limit and a request
+# of 50m/64Mi (exposed service) or 25m/32Mi (the others). A 4-service instance requests 125m, so
+# about 110 of them reach requests.cpu before the Deployment count: over that the Deployment is
+# accepted but its pod is not (the "address that never works" case above).
 #
 # Deployments and Services are capped below pods on purpose: over a pod quota the Deployment is
 # still accepted and the player gets an address that never works, while a rejected Deployment makes

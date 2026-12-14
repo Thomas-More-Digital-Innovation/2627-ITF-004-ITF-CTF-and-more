@@ -189,10 +189,11 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
         if flags and not c.dynamic_flag:
             c.flag = flags[0] if isinstance(flags[0], str) else flags[0].get("content", "")
         if c.compose:
+            # Any error fails only this challenge, never the whole sync run.
             try:
                 load_compose(c)
-            except (ComposeError, OSError, RuntimeError) as e:
-                c.error = f"{c.compose}: {e}"
+            except Exception as e:  # noqa: BLE001
+                c.error = f"{c.compose}: {e if isinstance(e, ComposeError) else repr(e)}"
                 log(f"[!] {c.name}: {c.error}")
         else:
             c.image = f"{IMAGE_PREFIX}/{c.slug}:{content_tag(c.path, c.context, c.dockerfile, c.flag)}"

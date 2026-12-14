@@ -51,6 +51,27 @@ class ParseCompose(unittest.TestCase):
             (s,), _ = parse_compose(f"services:\n  a:\n    image: x\n    ports: [{entry}]\n")
             self.assertEqual(s.port, want, entry)
 
+    def test_unquoted_port_mappings_are_not_base60(self):
+        # YAML 1.1 reads 22:22 as 1342 and 2222:22 as 133342; compose reads them as strings.
+        for entry, want in [("22:22", 22), ("2222:22", 22), ("21:21", 21), ("8080", 8080), ("80", 80)]:
+            (s,), _ = parse_compose(f"services:\n  a:\n    image: x\n    ports:\n      - {entry}\n")
+            self.assertEqual(s.port, want, entry)
+
+    def test_numeric_service_name(self):
+        (s,), _ = parse_compose("services:\n  123: {image: x, ports: ['80']}\n")
+        self.assertEqual((s.name, s.port), ("123", 80))
+
+    def test_extension_fields_ignored(self):
+        doc = ("x-base: &base\n  image: x\n  environment: {A: '1'}\n"
+               "services:\n  a:\n    <<: *base\n    x-note: hi\n    ports: ['80']\n")
+        (s,), warnings = parse_compose(doc)
+        self.assertEqual((s.image, s.env, warnings), ("x", {"A": "1"}, []))
+
+    def test_dockerfile_inside_context(self):
+        doc = "services:\n  a:\n    build: {context: web, dockerfile: docker/Dockerfile.prod}\n    ports: ['80']\n"
+        (s,), _ = parse_compose(doc)
+        self.assertEqual((s.context, s.dockerfile), ("web", "docker/Dockerfile.prod"))
+
     def test_explicit_expose(self):
         doc = "services:\n  a: {image: x, ports: ['80']}\n  b: {image: y, ports: ['81']}\n"
         services, _ = parse_compose(doc, expose="b")
@@ -83,6 +104,11 @@ class ParseCompose(unittest.TestCase):
         many = "services:\n" + "".join(f"  s{i}: {{image: x, expose: ['{1000 + i}']}}\n" for i in range(MAX_SERVICES + 1))
         self.assertRejected(many, "at most")
         self.assertRejected("services: {}\n", "no services")
+        self.assertRejected("services:\n  a: {image: x, ports: '80'}\n", "ports must be a list")
+        self.assertRejected("services:\n  a: {image: x, expose: 80}\n", "expose must be a list", expose="a")
+        self.assertRejected("services:\n  a: {image: x, ports: [{published: 80}]}\n", "cannot read port")
+        self.assertRejected("services:\n  a: {build: {context: web, dockerfile: ../Dockerfile}, ports: [80]}\n",
+                            "inside the build context")
         self.assertRejected("x: [\n", "invalid YAML")
 
 

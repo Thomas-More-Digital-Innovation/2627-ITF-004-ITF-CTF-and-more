@@ -14,13 +14,16 @@ Each instance runs all services as containers of ONE pod. Every service name res
   - two services cannot listen on the same port;
   - services start together: `depends_on` is ignored, so a service must retry until the
     services it needs are up;
-  - every container gets the per-container limits of challenge-limits.yaml (500m / 512Mi).
+  - every container gets the limits of challenge-limits.yaml (500m / 512Mi); the exposed service
+    requests 50m / 64Mi, the others 25m / 32Mi.
 
 Supported per service: build (string or context/dockerfile), image, command, entrypoint,
 environment, ports, expose. Ignored: depends_on, restart, container_name, healthcheck.
-Anything else (volumes, networks, privileged, cap_add, ...) is rejected, as are top-level
-volumes/networks, so a challenge never silently runs differently than its compose file says.
-`${VAR}` interpolation is not done.
+Extension fields (`x-*`, e.g. YAML anchors for shared config) are ignored. Anything else
+(volumes, networks, privileged, cap_add, ...) is rejected, as are top-level volumes/networks, so
+a challenge never silently runs differently than its compose file says. `${VAR}` interpolation
+is not done. Scalars are read as compose reads them: `- 22:22` is the string "22:22", not the
+YAML 1.1 base-60 integer 1342.
 """
 import posixpath
 import re
@@ -39,6 +42,23 @@ DNS_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 
 class ComposeError(ValueError):
     pass
+
+
+class _Loader(yaml.SafeLoader):
+    """SafeLoader without YAML 1.1 base-60/hex/octal integers. PyYAML reads an unquoted port
+    mapping like `22:22` as 1342; docker compose (YAML 1.2) reads it as a string."""
+
+
+_Loader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:int"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_Loader.add_implicit_resolver("tag:yaml.org,2002:int", re.compile(r"^[-+]?(0|[1-9][0-9]*)$"),
+                              list("-+0123456789"))
+
+
+def _extension(key) -> bool:
+    return isinstance(key, str) and key.startswith("x-")
 
 
 @dataclass
@@ -99,8 +119,14 @@ def _env(value, svc: str) -> dict[str, str]:
 def _container_ports(svc: str, spec: dict) -> list[int]:
     """Container-side ports from `ports` ("80", "8080:80", "127.0.0.1:8080:80/tcp", {target: 80})
     and `expose`."""
+    entries = []
+    for key in ("ports", "expose"):
+        value = spec.get(key) or []
+        if not isinstance(value, list):
+            raise ComposeError(f"service '{svc}': {key} must be a list")
+        entries += value
     ports = []
-    for entry in (spec.get("ports") or []) + (spec.get("expose") or []):
+    for entry in entries:
         raw = entry.get("target") if isinstance(entry, dict) else str(entry).split("/")[0].split(":")[-1]
         try:
             port = int(raw)
@@ -125,7 +151,11 @@ def _build(svc: str, value, compose_dir: str) -> tuple[str, str]:
     ctx = posixpath.normpath(posixpath.join(compose_dir, str(ctx)))
     if ctx.startswith("..") or posixpath.isabs(ctx):
         raise ComposeError(f"service '{svc}': build context must stay inside the challenge directory")
-    return ctx, str(dockerfile)
+    # The sync builds with the context as Dockerfile directory and hashes only the context.
+    dockerfile = posixpath.normpath(str(dockerfile))
+    if dockerfile.startswith("..") or posixpath.isabs(dockerfile):
+        raise ComposeError(f"service '{svc}': build.dockerfile must be inside the build context")
+    return ctx, dockerfile
 
 
 def parse_compose(text: str, compose_path: str = "docker-compose.yml",
@@ -133,12 +163,12 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
     """Parses a compose file. `compose_path` is relative to the challenge dir and only used to
     resolve build contexts. Returns (services, warnings); the exposed service has `port` set."""
     try:
-        doc = yaml.safe_load(text) or {}
+        doc = yaml.load(text, Loader=_Loader) or {}
     except yaml.YAMLError as e:
         raise ComposeError(f"invalid YAML: {e}")
     if not isinstance(doc, dict):
         raise ComposeError("compose file must be a mapping")
-    unknown = set(doc) - TOP_LEVEL_KEYS
+    unknown = {k for k in doc if not _extension(k)} - TOP_LEVEL_KEYS
     if unknown:
         raise ComposeError(f"top-level '{sorted(unknown)[0]}' is not supported")
     for key in ("volumes", "networks"):
@@ -148,6 +178,8 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
     specs = doc.get("services") or {}
     if not isinstance(specs, dict) or not specs:
         raise ComposeError("no services defined")
+    # Keys may be YAML ints (`123:`); names are compared and looked up as strings from here on.
+    specs = {str(k): v for k, v in specs.items()}
     if len(specs) > MAX_SERVICES:
         raise ComposeError(f"{len(specs)} services, at most {MAX_SERVICES} are allowed")
 
@@ -158,14 +190,13 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
     seen_ports: dict[int, str] = {}
 
     for name, spec in specs.items():
-        name = str(name)
         spec = spec or {}
         if not DNS_LABEL.match(name):
             raise ComposeError(f"service name '{name}' must be lowercase letters, digits and '-' "
                                "(it becomes a container name and a hostname)")
         if not isinstance(spec, dict):
             raise ComposeError(f"service '{name}' must be a mapping")
-        unsupported = set(spec) - SUPPORTED_KEYS - IGNORED_KEYS
+        unsupported = {k for k in spec if not _extension(k)} - SUPPORTED_KEYS - IGNORED_KEYS
         if unsupported:
             raise ComposeError(f"service '{name}': '{sorted(unsupported)[0]}' is not supported")
         for key in sorted(set(spec) & IGNORED_KEYS):
