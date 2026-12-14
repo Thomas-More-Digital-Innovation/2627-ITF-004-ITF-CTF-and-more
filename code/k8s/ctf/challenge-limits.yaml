@@ -6,10 +6,11 @@
 # the chall-manager reaper only removes after 3 minutes (they filled a 200 quota in the load test).
 # A compose-based challenge (deploy.compose, up to 4 services) is still one Deployment, Service and
 # pod per instance, but every service is a container. The exposed one gets 50m/64Mi requested and
-# 500m/512Mi as limit, the others 25m/32Mi and 250m/256Mi. A 4-service instance thus counts 1.25 CPU
-# and 1.25 GiB against the limits quotas, which fill up first: next to 150 single-container
-# instances (75 CPU) only about 48 of them fit in limits.cpu. Over that the Deployment is accepted
-# but its pod is not (the "address that never works" case above).
+# 500m/512Mi as limit, the others 25m/32Mi and 250m/512Mi. A 4-service instance thus counts
+# 1.25 CPU and 2 GiB against the limits quotas, which fill up first, memory before CPU: next to
+# 150 single-container instances (75 GiB) only about 30 of them fit in limits.memory (about 60
+# 2-service ones). Over that the Deployment is accepted but its pod is not (the "address that
+# never works" case above).
 #
 # Deployments and Services are capped below pods on purpose: over a pod quota the Deployment is
 # still accepted and the player gets an address that never works, while a rejected Deployment makes

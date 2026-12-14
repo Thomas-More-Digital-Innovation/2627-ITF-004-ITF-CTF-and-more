@@ -69,6 +69,22 @@ class ParseCompose(unittest.TestCase):
         self.assertEqual((worker.image, worker.image_of), ("", "web"))
         self.assertEqual((db.image, db.image_of), ("redis", ""))
 
+    def test_restart_keep_running_allowed(self):
+        for value in ("always", "unless-stopped"):
+            (s,), warnings = parse_compose(f"services:\n  a: {{image: x, ports: [80], restart: {value}}}\n")
+            self.assertEqual(warnings, [])
+
+    def test_lenient_values(self):
+        doc = ("services:\n  data:\n    build: {context: ..web, dockerfile: }\n"
+               "    command: [app, --debug, true]\n    ports: ['8080:80', '8081:80']\n")
+        (s,), warnings = parse_compose(doc)
+        self.assertEqual((s.context, s.dockerfile, s.args), ("..web", "Dockerfile", ["app", "--debug", "true"]))
+        self.assertEqual(warnings, [])
+
+    def test_numeric_expose(self):
+        services, _ = parse_compose("services:\n  123: {image: x, ports: [80]}\n  db: {image: y}\n", expose=123)
+        self.assertEqual(services[0].name, "123")
+
     def test_numeric_service_name(self):
         (s,), _ = parse_compose("services:\n  123: {image: x, ports: ['80']}\n")
         self.assertEqual((s.name, s.port), ("123", 80))
@@ -125,6 +141,11 @@ class ParseCompose(unittest.TestCase):
         self.assertRejected("services:\n  a: {image: x, ports: [{target: 53, protocol: udp}]}\n", "only TCP")
         self.assertRejected("services:\n  a: {image: x, ports: [80], entrypoint: []}\n", "empty value")
         self.assertRejected("services:\n  a: {image: x, ports: [80], command: ''}\n", "empty value")
+        self.assertRejected("services:\n  a: {image: x, ports: [80]}\n  seed: {image: y, restart: no}\n", "must keep running")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], restart: on-failure}\n", "must keep running")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], environment: {U: '${USER:-x}'}}\n", "interpolation")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], command: 'echo ${HOME}'}\n", "interpolation")
+        self.assertRejected("services:\n  1: {image: x, ports: [80]}\n  '1': {image: y}\n", "same name")
         self.assertRejected("x: [\n", "invalid YAML")
 
 

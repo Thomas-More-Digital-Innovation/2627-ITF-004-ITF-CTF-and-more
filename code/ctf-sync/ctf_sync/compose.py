@@ -14,18 +14,22 @@ Each instance runs all services as containers of ONE pod. Every service name res
   - two services cannot listen on the same port;
   - services start together: `depends_on` is ignored, so a service must retry until the
     services it needs are up;
+  - every service must keep running: an exited container is restarted and makes the pod
+    unready, which takes the exposed port offline. One-shot services (`restart: "no"` or
+    `on-failure`, e.g. a seed job) are rejected; seed from the app or the db image instead;
   - the exposed service gets 50m / 64Mi requested and 500m / 512Mi as limit, the others
-    25m / 32Mi and 250m / 256Mi;
+    25m / 32Mi and 250m / 512Mi (the memory limit is not halved: MySQL/MariaDB need ~400Mi idle);
   - only TCP ports.
 
 Supported per service: build (string or context/dockerfile), image, command, entrypoint,
-environment, ports, expose. Ignored: depends_on, restart, container_name, healthcheck.
+environment, ports, expose, restart (always / unless-stopped only). Ignored: depends_on,
+container_name, healthcheck.
 A service with `image: X` and no `build` runs the image another service builds with
 `build` + `image: X`, as under compose. Extension fields (`x-*`, e.g. YAML anchors for shared
 config) are ignored. Anything else
 (volumes, networks, privileged, cap_add, ...) is rejected, as are top-level volumes/networks, so
 a challenge never silently runs differently than its compose file says. `${VAR}` interpolation
-is not done. Scalars are read as compose (YAML 1.2) reads them: `- 22:22` is the string "22:22",
+is not done, so values containing `${` are rejected. Scalars are read as compose (YAML 1.2) reads them: `- 22:22` is the string "22:22",
 not the YAML 1.1 base-60 integer 1342, and `on`/`yes` stay strings.
 """
 import posixpath
@@ -37,8 +41,9 @@ import yaml
 
 MAX_SERVICES = 4
 
-SUPPORTED_KEYS = {"build", "image", "command", "entrypoint", "environment", "ports", "expose"}
-IGNORED_KEYS = {"depends_on", "restart", "container_name", "healthcheck"}
+SUPPORTED_KEYS = {"build", "image", "command", "entrypoint", "environment", "ports", "expose", "restart"}
+IGNORED_KEYS = {"depends_on", "container_name", "healthcheck"}
+KEEP_RUNNING = {"always", "unless-stopped"}
 TOP_LEVEL_KEYS = {"services", "version", "name", "volumes", "networks"}
 DNS_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 
@@ -91,17 +96,27 @@ class Service:
         return out
 
 
+def _scalar(v) -> str:
+    return str(v).lower() if isinstance(v, bool) else str(v)
+
+
+def _no_interpolation(value: str, what: str) -> str:
+    if "${" in value:
+        raise ComposeError(f"{what}: ${{...}} variable interpolation is not supported")
+    return value
+
+
 def _cmd(value, what: str) -> list[str]:
     if isinstance(value, str):
         cmd = shlex.split(value)
     elif isinstance(value, list) and all(isinstance(v, (str, int, float)) for v in value):
-        cmd = [str(v) for v in value]
+        cmd = [_scalar(v) for v in value]
     else:
         raise ComposeError(f"{what}: expected a string or a list of strings")
     if not cmd:
         # Compose clears the image's value with an empty one; Kubernetes treats empty as unset.
         raise ComposeError(f"{what}: an empty value is not supported")
-    return cmd
+    return [_no_interpolation(c, what) for c in cmd]
 
 
 def _env(value, svc: str) -> dict[str, str]:
@@ -122,7 +137,7 @@ def _env(value, svc: str) -> dict[str, str]:
         if v is None:
             raise ComposeError(f"service '{svc}': environment {k} has no value "
                                "(values from the host environment are not supported)")
-        env[str(k)] = str(v).lower() if isinstance(v, bool) else str(v)
+        env[str(k)] = _no_interpolation(_scalar(v), f"service '{svc}': environment {k}")
     return env
 
 
@@ -154,6 +169,11 @@ def _container_ports(svc: str, spec: dict) -> list[int]:
     return ports
 
 
+def _escapes(path: str) -> bool:
+    """True if a normalized relative path leaves its base directory (`..data` does not)."""
+    return path == ".." or path.startswith("../") or posixpath.isabs(path)
+
+
 def _build(svc: str, value, compose_dir: str) -> tuple[str, str]:
     if isinstance(value, str):
         ctx, dockerfile = value, "Dockerfile"
@@ -161,15 +181,15 @@ def _build(svc: str, value, compose_dir: str) -> tuple[str, str]:
         extra = set(value) - {"context", "dockerfile"}
         if extra:
             raise ComposeError(f"service '{svc}': build.{sorted(extra)[0]} is not supported")
-        ctx, dockerfile = value.get("context", "."), value.get("dockerfile", "Dockerfile")
+        ctx, dockerfile = value.get("context") or ".", value.get("dockerfile") or "Dockerfile"
     else:
         raise ComposeError(f"service '{svc}': build must be a path or a mapping")
     ctx = posixpath.normpath(posixpath.join(compose_dir, str(ctx)))
-    if ctx.startswith("..") or posixpath.isabs(ctx):
+    if _escapes(ctx):
         raise ComposeError(f"service '{svc}': build context must stay inside the challenge directory")
     # The sync builds with the context as Dockerfile directory and hashes only the context.
     dockerfile = posixpath.normpath(str(dockerfile))
-    if dockerfile.startswith("..") or posixpath.isabs(dockerfile):
+    if _escapes(dockerfile):
         raise ComposeError(f"service '{svc}': build.dockerfile must be inside the build context")
     return ctx, dockerfile
 
@@ -195,7 +215,11 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
     if not isinstance(specs, dict) or not specs:
         raise ComposeError("no services defined")
     # Keys may be YAML ints (`123:`); names are compared and looked up as strings from here on.
-    specs = {str(k): v for k, v in specs.items()}
+    named = {str(k): v for k, v in specs.items()}
+    if len(named) != len(specs):
+        raise ComposeError("two services have the same name (e.g. 1 and '1')")
+    specs = named
+    expose = str(expose) if expose not in (None, "") else ""
     if len(specs) > MAX_SERVICES:
         raise ComposeError(f"{len(specs)} services, at most {MAX_SERVICES} are allowed")
 
@@ -216,6 +240,9 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
         unsupported = {k for k in spec if not _extension(k)} - SUPPORTED_KEYS - IGNORED_KEYS
         if unsupported:
             raise ComposeError(f"service '{name}': '{sorted(unsupported)[0]}' is not supported")
+        if "restart" in spec and str(spec["restart"]) not in KEEP_RUNNING:
+            raise ComposeError(f"service '{name}': restart {spec['restart']!r} is not supported: every "
+                               "service must keep running (an exited container takes the instance offline)")
         for key in sorted(set(spec) & IGNORED_KEYS):
             warnings.append(f"service '{name}': '{key}' is ignored")
 
@@ -256,7 +283,7 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
         expose = published[0]
     if not ports[expose]:
         raise ComposeError(f"exposed service '{expose}' declares no port")
-    if len(ports[expose]) > 1:
+    if len(set(ports[expose])) > 1:
         warnings.append(f"service '{expose}': only port {ports[expose][0]} is exposed")
     next(s for s in services if s.name == expose).port = ports[expose][0]
     # Exposed service first: it is the "primary" container (its image seeds the dynamic flag).

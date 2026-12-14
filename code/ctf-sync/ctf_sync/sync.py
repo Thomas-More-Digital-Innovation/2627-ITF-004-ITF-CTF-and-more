@@ -186,7 +186,16 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
                 setattr(c, k, v)
             else:
                 log(f"[*] {rel_path}: deploy.{k} is not a deploy setting, ignored")
-        c.name = meta["name"]
+        c.name = meta.get("name") or rel_path
+        if not meta.get("name"):
+            c.error = "challenge.yml has no name"
+            log(f"[!] {rel_path}: {c.error}")
+            dynamic.append(c)
+            continue
+        if c.compose:
+            for k in ("command", "port", "context", "dockerfile"):
+                if k in deploy:
+                    log(f"[*] {c.name}: deploy.{k} is ignored with deploy.compose (set it in the compose file)")
         c.slug = re.sub(r"[^a-z0-9]+", "-", Path(rel_path).name.lower()).strip("-")
         flags = meta.get("flags") or []
         if flags and not c.dynamic_flag:
@@ -277,13 +286,21 @@ def build(job: BuildJob) -> tuple[BuildJob, bool, str]:
 def build_missing(challenges: list[Challenge]) -> list[Challenge]:
     """Builds missing images in parallel. Returns challenges whose images are all available."""
     valid = [c for c in challenges if not c.error]
-    todo = [j for c in valid for j in c.builds if not image_exists(j.image)]
+    failed: set[str] = set()
+    todo = []
     for c in valid:
         for j in c.builds:
-            if j not in todo:
+            try:
+                present = image_exists(j.image)
+            except Exception as e:  # noqa: BLE001 - a registry hiccup fails only this challenge
+                failed.add(c.name)
+                log(f"[!] {c.name}: checking {j.image} failed: {e!r}")
+                continue
+            if present:
                 log(f"[=] {c.name}: {j.image} up to date")
+            else:
+                todo.append(j)
 
-    failed: set[str] = set()
     if todo:
         log(f"[*] Building {len(todo)} image(s), {BUILD_CONCURRENCY} at a time...")
         with ThreadPoolExecutor(BUILD_CONCURRENCY) as pool:

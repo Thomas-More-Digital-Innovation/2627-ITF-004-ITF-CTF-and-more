@@ -183,13 +183,14 @@ data:
     }
 
     func newContainer(s service, flagEnv, flag string) map[string]any {
-    	// Services players don't connect to (a compose challenge's database, ...) get half, so
-    	// multi-container instances use up the namespace's quotas less quickly.
+    	// Services players don't connect to (a compose challenge's database, ...) get half the CPU, so
+    	// multi-container instances use up the namespace's quotas less quickly. Not half the memory
+    	// limit: MySQL/MariaDB need ~400Mi idle and would be OOM-killed.
     	requests := map[string]any{"cpu": "50m", "memory": "64Mi"}
     	limits := map[string]any{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "1Gi"}
     	if s.Port == 0 {
     		requests = map[string]any{"cpu": "25m", "memory": "32Mi"}
-    		limits = map[string]any{"cpu": "250m", "memory": "256Mi", "ephemeral-storage": "1Gi"}
+    		limits = map[string]any{"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "1Gi"}
     	}
     	c := map[string]any{
     		"name":            s.Name,
