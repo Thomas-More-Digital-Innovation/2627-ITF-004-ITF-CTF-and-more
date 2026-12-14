@@ -15,8 +15,13 @@ Each instance runs all services as containers of ONE pod. Every service name res
   - services start together: `depends_on` is ignored, so a service must retry until the
     services it needs are up;
   - every service must keep running: an exited container is restarted and makes the pod
-    unready, which takes the exposed port offline. One-shot services (`restart: "no"` or
-    `on-failure`, e.g. a seed job) are rejected; seed from the app or the db image instead;
+    unready, which takes the exposed port offline. One-shot services (a seed or migration job)
+    therefore don't work: seed from the app or the db image instead. `restart: "no"` and
+    `on-failure` are rejected, but a one-shot service without `restart:` cannot be detected;
+  - service names must not be all digits (resolvers read `123` as an IP address);
+  - Kubernetes expands `$(NAME)` in command, args and env values when NAME is an env var of the
+    container (e.g. `$(FLAG)`); compose leaves it to the shell. Avoid `$(VAR)`-style shell
+    substitution of such names;
   - the exposed service gets 50m / 64Mi requested and 500m / 512Mi as limit, the others
     25m / 32Mi and 250m / 512Mi (the memory limit is not halved: MySQL/MariaDB need ~400Mi idle);
   - only TCP ports.
@@ -173,7 +178,7 @@ def _container_ports(svc: str, spec: dict) -> list[int]:
         if isinstance(entry, dict):
             raw, proto = entry.get("target"), str(entry.get("protocol", "tcp"))
         else:
-            raw, _, proto = str(entry).partition("/")
+            raw, _, proto = _no_interpolation(str(entry), f"service '{svc}': port").partition("/")
             raw = raw.split(":")[-1]
         if (proto or "tcp").lower() != "tcp":
             raise ComposeError(f"service '{svc}': port {entry!r}: only TCP is supported")
@@ -185,6 +190,16 @@ def _container_ports(svc: str, spec: dict) -> list[int]:
             raise ComposeError(f"service '{svc}': port {port} out of range")
         ports.append(port)
     return ports
+
+
+def _image_ref(ref: str) -> str:
+    """Normalized image reference, so `myapp`, `myapp:latest` and `docker.io/library/myapp` match."""
+    for prefix in ("docker.io/library/", "index.docker.io/library/", "docker.io/", "index.docker.io/"):
+        if ref.startswith(prefix):
+            ref = ref[len(prefix):]
+            break
+    last = ref.rsplit("/", 1)[-1]
+    return ref if ":" in last or "@" in last else ref + ":latest"
 
 
 def _escapes(path: str) -> bool:
@@ -252,7 +267,7 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
 
     for name, spec in specs.items():
         spec = spec or {}
-        if not DNS_LABEL.match(name):
+        if not DNS_LABEL.match(name) or name.isdigit():
             raise ComposeError(f"service name '{name}' must be lowercase letters, digits and '-' "
                                "(it becomes a container name and a hostname)")
         if not isinstance(spec, dict):
@@ -270,7 +285,7 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
         if "build" in spec:
             svc.context, svc.dockerfile = _build(name, spec["build"], compose_dir)
             if spec.get("image"):
-                built[str(spec["image"])] = name
+                built[_image_ref(str(spec["image"]))] = name
         elif spec.get("image"):
             svc.image = _no_interpolation(str(spec["image"]), f"service '{name}': image")
         else:
@@ -289,8 +304,8 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
         services.append(svc)
 
     for s in services:
-        if not s.context and s.image in built:
-            s.image, s.image_of = "", built[s.image]
+        if not s.context and _image_ref(s.image) in built:
+            s.image, s.image_of = "", built[_image_ref(s.image)]
 
     if expose:
         if expose not in ports:

@@ -82,12 +82,18 @@ class ParseCompose(unittest.TestCase):
         self.assertEqual(warnings, [])
 
     def test_numeric_expose(self):
-        services, _ = parse_compose("services:\n  123: {image: x, ports: [80]}\n  db: {image: y}\n", expose=123)
-        self.assertEqual(services[0].name, "123")
+        services, _ = parse_compose("services:\n  app1: {image: x, ports: [80]}\n  db: {image: y}\n", expose="app1")
+        self.assertEqual(services[0].name, "app1")
 
-    def test_numeric_service_name(self):
-        (s,), _ = parse_compose("services:\n  123: {image: x, ports: ['80']}\n")
-        self.assertEqual((s.name, s.port), ("123", 80))
+    def test_image_reuse_normalizes_refs(self):
+        doc = ("services:\n  web: {build: ., image: chall-app, ports: ['80']}\n"
+               "  a: {image: 'chall-app:latest'}\n  b: {image: docker.io/library/chall-app}\n  c: {image: 'chall-app:2'}\n")
+        _, a, b, c = parse_compose(doc)[0]
+        self.assertEqual([x.image_of for x in (a, b, c)], ["web", "web", ""])
+
+    def test_numeric_service_name_rejected(self):
+        # Resolvers read an all-digit name as an IP address, so hostAliases can't make it resolve.
+        self.assertRejected("services:\n  123: {image: x, ports: ['80']}\n", "service name '123'")
 
     def test_extension_fields_ignored(self):
         doc = ("x-base: &base\n  image: x\n  environment: {A: '1'}\n"
@@ -160,6 +166,7 @@ class ParseCompose(unittest.TestCase):
         self.assertRejected("services:\n  a: {image: x, ports: [80], environment: {U: '${USER:-x}'}}\n", "interpolation")
         self.assertRejected("services:\n  a: {image: x, ports: [80], command: 'echo ${HOME}'}\n", "interpolation")
         self.assertRejected("services:\n  1: {image: x, ports: [80]}\n  '1': {image: y}\n", "same name")
+        self.assertRejected("services:\n  a: {image: x, ports: ['8080:${APP_PORT}']}\n", "interpolation")
         self.assertRejected("x: [\n", "invalid YAML")
 
 

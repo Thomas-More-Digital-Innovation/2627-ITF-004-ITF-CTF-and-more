@@ -20,7 +20,9 @@ next run.
 import base64
 import hashlib
 import json
+import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -216,7 +218,9 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
 
 def load_compose(c: Challenge) -> None:
     """Fills c.services from the compose file; c.image/c.port become the exposed service's."""
-    compose_path = Path(c.compose).as_posix()
+    compose_path = posixpath.normpath(str(c.compose))
+    if compose_path == ".." or compose_path.startswith("../") or posixpath.isabs(compose_path):
+        raise ComposeError("deploy.compose must be inside the challenge directory")
     c.services, warnings = parse_compose((c.dir / compose_path).read_text(), compose_path, c.expose)
     for w in warnings:
         log(f"[*] {c.name}: {w}")
@@ -293,7 +297,7 @@ def build_missing(challenges: list[Challenge]) -> list[Challenge]:
             try:
                 present = image_exists(j.image)
             except Exception as e:  # noqa: BLE001 - a registry hiccup fails only this challenge
-                failed.add(c.name)
+                failed.add(c.path)
                 log(f"[!] {c.name}: checking {j.image} failed: {e!r}")
                 continue
             if present:
@@ -308,10 +312,10 @@ def build_missing(challenges: list[Challenge]) -> list[Challenge]:
                 if ok:
                     log(f"[+] Built {j.image}")
                 else:
-                    failed.add(j.challenge.name)
+                    failed.add(j.challenge.path)
                     tail = "\n".join(output.splitlines()[-40:])
                     log(f"[!] Build FAILED for {j.challenge.name} ({j.image}):\n{tail}\n---")
-    return [c for c in valid if c.name not in failed]
+    return [c for c in valid if c.path not in failed]
 
 
 # --------------------------------------------------------------------------- CTFd
@@ -322,8 +326,9 @@ def register(api: CtfdApi, c: Challenge, existing: dict | None) -> None:
                   "host": env("CHALLENGE_HOST")}
     if c.services:
         additional["services"] = json.dumps([s.to_scenario() for s in c.services])
-    elif isinstance(c.command, list) and c.command:
-        additional["command"] = json.dumps([str(x) for x in c.command])
+    elif c.command:
+        cmd = shlex.split(c.command) if isinstance(c.command, str) else [str(x) for x in c.command]
+        additional["command"] = json.dumps(cmd)
     if c.dynamic_flag:
         additional["dynamic_flag"] = "true"
         additional["flag_prefix"] = c.flag_prefix or c.slug.replace("-", "_")
