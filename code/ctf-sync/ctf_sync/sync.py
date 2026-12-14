@@ -182,6 +182,11 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
             continue
 
         c = Challenge(path=rel_path, meta=meta)
+        if not isinstance(deploy, dict):
+            c.name, c.error = meta.get("name") or rel_path, "deploy must be a mapping"
+            log(f"[!] {rel_path}: {c.error}")
+            dynamic.append(c)
+            continue
         for k, v in deploy.items():
             if k in DEPLOY_FIELDS:
                 setattr(c, k, v)
@@ -211,12 +216,23 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
                 load_compose(c)
             else:
                 c.image = f"{IMAGE_PREFIX}/{c.slug}:{content_tag(c.path, c.context, c.dockerfile, c.flag)}"
+            check_contained(c)
         except Exception as e:  # noqa: BLE001
             c.error = f"{c.compose or c.context}: {e if isinstance(e, ComposeError) else repr(e)}"
             log(f"[!] {c.name}: {c.error}")
         dynamic.append(c)
 
     return sorted(set(static_dirs)), dynamic
+
+
+def check_contained(c: Challenge) -> None:
+    """Build contexts and Dockerfiles must resolve inside the challenge directory: a committed
+    symlink (`web -> /`) would otherwise send the sync pod's files (tokens!) to buildkit."""
+    root = c.dir.resolve()
+    for j in c.builds:
+        for path in (j.context_dir, j.context_dir / j.dockerfile):
+            if not path.resolve().is_relative_to(root):
+                raise ComposeError(f"{path.relative_to(c.dir)} resolves outside the challenge directory")
 
 
 def load_compose(c: Challenge) -> None:
@@ -489,7 +505,7 @@ def main() -> None:
     for c in ready:
         try:
             register(api, c, existing.get(c.name))
-        except RuntimeError as e:
+        except Exception as e:  # noqa: BLE001 - one challenge never stops the others
             log(f"[!] Registering '{c.name}' failed: {e}")
             failed.append(c.name)
 

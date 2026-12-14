@@ -70,9 +70,9 @@ class _Loader(yaml.SafeLoader):
     reads an unquoted port mapping like `22:22` as the base-60 int 1342, and on/yes as true."""
 
 
-_INT, _BOOL = "tag:yaml.org,2002:int", "tag:yaml.org,2002:bool"
-_Loader.yaml_implicit_resolvers = {
-    first: [(tag, rx) for tag, rx in resolvers if tag not in (_INT, _BOOL)]
+_INT, _BOOL, _TIME = "tag:yaml.org,2002:int", "tag:yaml.org,2002:bool", "tag:yaml.org,2002:timestamp"
+_Loader.yaml_implicit_resolvers = {  # YAML 1.2 has no implicit timestamps either
+    first: [(tag, rx) for tag, rx in resolvers if tag not in (_INT, _BOOL, _TIME)]
     for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
 _Loader.add_implicit_resolver(_INT, re.compile(r"^[-+]?(0|[1-9][0-9]*)$"), list("-+0123456789"))
@@ -113,8 +113,9 @@ def _scalar(v) -> str:
     return str(v).lower() if isinstance(v, bool) else str(v)
 
 
-def _no_interpolation(value: str, what: str) -> str:
-    """Rejects compose variable references ($VAR, ${VAR}); `$$` is an escaped `$`."""
+def _no_interpolation(value: str, what: str, env: bool = False) -> str:
+    """Rejects compose variable references ($VAR, ${VAR}); `$$` is an escaped `$`. In env values
+    also `$(`: Kubernetes expands `$(NAME)` there when NAME is an earlier env var."""
     i = 0
     while i < len(value):
         if value[i] == "$":
@@ -122,6 +123,9 @@ def _no_interpolation(value: str, what: str) -> str:
             if nxt == "$":
                 i += 2
                 continue
+            if env and nxt == "(":
+                raise ComposeError(f"{what}: $( in environment values is expanded by Kubernetes; "
+                                   "write $$( for a literal $(")
             if nxt == "{" or nxt == "_" or nxt.isalpha():
                 raise ComposeError(f"{what}: variable interpolation ({value[i:i + 12]!r}...) is not "
                                    "supported; write $$ for a literal $")
@@ -160,7 +164,9 @@ def _env(value, svc: str) -> dict[str, str]:
         if v is None:
             raise ComposeError(f"service '{svc}': environment {k} has no value "
                                "(values from the host environment are not supported)")
-        env[str(k)] = _no_interpolation(_scalar(v), f"service '{svc}': environment {k}")
+        if not isinstance(v, (str, int, float, bool)):
+            raise ComposeError(f"service '{svc}': environment {k} must be a single value")
+        env[str(k)] = _no_interpolation(_scalar(v), f"service '{svc}': environment {k}", env=True)
     return env
 
 
@@ -320,6 +326,9 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
         raise ComposeError(f"exposed service '{expose}' declares no port")
     if len(set(ports[expose])) > 1:
         warnings.append(f"service '{expose}': only port {ports[expose][0]} is exposed")
+    for n in ports:
+        if n != expose and (specs[n] or {}).get("ports"):
+            warnings.append(f"service '{n}': ports are not published, only '{expose}' is reachable")
     next(s for s in services if s.name == expose).port = ports[expose][0]
     # Exposed service first: it is the "primary" container (its image seeds the dynamic flag).
     services.sort(key=lambda s: s.name != expose)
