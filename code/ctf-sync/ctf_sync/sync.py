@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import requests
@@ -90,6 +90,7 @@ class Challenge:
 
 # Set at runtime, never from challenge.yml's deploy block.
 RUNTIME_FIELDS = {"path", "meta", "name", "slug", "image", "flag", "services", "error"}
+DEPLOY_FIELDS = {f.name for f in fields(Challenge)} - RUNTIME_FIELDS
 
 
 @dataclass
@@ -181,22 +182,24 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
 
         c = Challenge(path=rel_path, meta=meta)
         for k, v in deploy.items():
-            if hasattr(c, k) and k not in RUNTIME_FIELDS:
+            if k in DEPLOY_FIELDS:
                 setattr(c, k, v)
+            else:
+                log(f"[*] {rel_path}: deploy.{k} is not a deploy setting, ignored")
         c.name = meta["name"]
         c.slug = re.sub(r"[^a-z0-9]+", "-", Path(rel_path).name.lower()).strip("-")
         flags = meta.get("flags") or []
         if flags and not c.dynamic_flag:
             c.flag = flags[0] if isinstance(flags[0], str) else flags[0].get("content", "")
-        if c.compose:
-            # Any error fails only this challenge, never the whole sync run.
-            try:
+        # Any error fails only this challenge, never the whole sync run.
+        try:
+            if c.compose:
                 load_compose(c)
-            except Exception as e:  # noqa: BLE001
-                c.error = f"{c.compose}: {e if isinstance(e, ComposeError) else repr(e)}"
-                log(f"[!] {c.name}: {c.error}")
-        else:
-            c.image = f"{IMAGE_PREFIX}/{c.slug}:{content_tag(c.path, c.context, c.dockerfile, c.flag)}"
+            else:
+                c.image = f"{IMAGE_PREFIX}/{c.slug}:{content_tag(c.path, c.context, c.dockerfile, c.flag)}"
+        except Exception as e:  # noqa: BLE001
+            c.error = f"{c.compose or c.context}: {e if isinstance(e, ComposeError) else repr(e)}"
+            log(f"[!] {c.name}: {c.error}")
         dynamic.append(c)
 
     return sorted(set(static_dirs)), dynamic
@@ -211,6 +214,10 @@ def load_compose(c: Challenge) -> None:
     for s in c.services:
         if s.context:
             s.image = f"{IMAGE_PREFIX}/{c.slug}-{s.name}:{content_tag(c.path, s.context, s.dockerfile, c.flag)}"
+    by_name = {s.name: s for s in c.services}
+    for s in c.services:
+        if s.image_of:
+            s.image = by_name[s.image_of].image
     exposed = c.services[0]
     c.image, c.port = exposed.image, exposed.port
 
@@ -260,6 +267,8 @@ def build(job: BuildJob) -> tuple[BuildJob, bool, str]:
             capture_output=True, text=True,
         )
         return job, r.returncode == 0, r.stdout + r.stderr
+    except Exception as e:  # noqa: BLE001 - e.g. a missing Dockerfile fails only this challenge
+        return job, False, repr(e)
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -296,8 +305,8 @@ def register(api: CtfdApi, c: Challenge, existing: dict | None) -> None:
                   "host": env("CHALLENGE_HOST")}
     if c.services:
         additional["services"] = json.dumps([s.to_scenario() for s in c.services])
-    elif c.command:
-        additional["command"] = json.dumps(c.command)
+    elif isinstance(c.command, list) and c.command:
+        additional["command"] = json.dumps([str(x) for x in c.command])
     if c.dynamic_flag:
         additional["dynamic_flag"] = "true"
         additional["flag_prefix"] = c.flag_prefix or c.slug.replace("-", "_")

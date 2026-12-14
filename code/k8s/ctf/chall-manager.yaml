@@ -183,11 +183,13 @@ data:
     }
 
     func newContainer(s service, flagEnv, flag string) map[string]any {
-    	// Services players don't connect to (a compose challenge's database, ...) request less, so
-    	// multi-container instances use up the namespace's requests quota less quickly.
+    	// Services players don't connect to (a compose challenge's database, ...) get half, so
+    	// multi-container instances use up the namespace's quotas less quickly.
     	requests := map[string]any{"cpu": "50m", "memory": "64Mi"}
+    	limits := map[string]any{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "1Gi"}
     	if s.Port == 0 {
     		requests = map[string]any{"cpu": "25m", "memory": "32Mi"}
+    		limits = map[string]any{"cpu": "250m", "memory": "256Mi", "ephemeral-storage": "1Gi"}
     	}
     	c := map[string]any{
     		"name":            s.Name,
@@ -201,7 +203,7 @@ data:
     		},
     		"resources": map[string]any{
     			"requests": requests,
-    			"limits":   map[string]any{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
+    			"limits":   limits,
     		},
     	}
     	if s.Port > 0 {
@@ -296,8 +298,10 @@ data:
     			}
     		} else {
     			s := service{Name: "chall", Image: image, Port: port}
-    			if cmdStr := add["command"]; cmdStr != "" {
-    				_ = json.Unmarshal([]byte(cmdStr), &s.Command)
+    			// Only a clean decode is used: Go fills undecodable items with "" (["sleep", ""]).
+    			var cmd []string
+    			if cmdStr := add["command"]; cmdStr != "" && json.Unmarshal([]byte(cmdStr), &cmd) == nil {
+    				s.Command = cmd
     			}
     			services = []service{s}
     		}

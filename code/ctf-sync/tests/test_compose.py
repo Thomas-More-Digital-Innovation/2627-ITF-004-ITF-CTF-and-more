@@ -57,6 +57,18 @@ class ParseCompose(unittest.TestCase):
             (s,), _ = parse_compose(f"services:\n  a:\n    image: x\n    ports:\n      - {entry}\n")
             self.assertEqual(s.port, want, entry)
 
+    def test_yaml12_booleans(self):
+        (s,), _ = parse_compose("services:\n  a:\n    image: x\n    ports: [80]\n"
+                                "    environment: {MODE: on, OK: yes, DEBUG: true}\n")
+        self.assertEqual(s.env, {"MODE": "on", "OK": "yes", "DEBUG": "true"})
+
+    def test_reuses_image_built_by_other_service(self):
+        doc = ("services:\n  web: {build: ., image: myapp, ports: ['80']}\n"
+               "  worker: {image: myapp, command: [python, worker.py]}\n  db: {image: redis}\n")
+        web, worker, db = parse_compose(doc)[0]
+        self.assertEqual((worker.image, worker.image_of), ("", "web"))
+        self.assertEqual((db.image, db.image_of), ("redis", ""))
+
     def test_numeric_service_name(self):
         (s,), _ = parse_compose("services:\n  123: {image: x, ports: ['80']}\n")
         self.assertEqual((s.name, s.port), ("123", 80))
@@ -109,6 +121,10 @@ class ParseCompose(unittest.TestCase):
         self.assertRejected("services:\n  a: {image: x, ports: [{published: 80}]}\n", "cannot read port")
         self.assertRejected("services:\n  a: {build: {context: web, dockerfile: ../Dockerfile}, ports: [80]}\n",
                             "inside the build context")
+        self.assertRejected("services:\n  a: {image: x, ports: ['53:53/udp']}\n", "only TCP")
+        self.assertRejected("services:\n  a: {image: x, ports: [{target: 53, protocol: udp}]}\n", "only TCP")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], entrypoint: []}\n", "empty value")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], command: ''}\n", "empty value")
         self.assertRejected("x: [\n", "invalid YAML")
 
 

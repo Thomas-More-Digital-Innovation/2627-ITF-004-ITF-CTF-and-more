@@ -14,16 +14,19 @@ Each instance runs all services as containers of ONE pod. Every service name res
   - two services cannot listen on the same port;
   - services start together: `depends_on` is ignored, so a service must retry until the
     services it needs are up;
-  - every container gets the limits of challenge-limits.yaml (500m / 512Mi); the exposed service
-    requests 50m / 64Mi, the others 25m / 32Mi.
+  - the exposed service gets 50m / 64Mi requested and 500m / 512Mi as limit, the others
+    25m / 32Mi and 250m / 256Mi;
+  - only TCP ports.
 
 Supported per service: build (string or context/dockerfile), image, command, entrypoint,
 environment, ports, expose. Ignored: depends_on, restart, container_name, healthcheck.
-Extension fields (`x-*`, e.g. YAML anchors for shared config) are ignored. Anything else
+A service with `image: X` and no `build` runs the image another service builds with
+`build` + `image: X`, as under compose. Extension fields (`x-*`, e.g. YAML anchors for shared
+config) are ignored. Anything else
 (volumes, networks, privileged, cap_add, ...) is rejected, as are top-level volumes/networks, so
 a challenge never silently runs differently than its compose file says. `${VAR}` interpolation
-is not done. Scalars are read as compose reads them: `- 22:22` is the string "22:22", not the
-YAML 1.1 base-60 integer 1342.
+is not done. Scalars are read as compose (YAML 1.2) reads them: `- 22:22` is the string "22:22",
+not the YAML 1.1 base-60 integer 1342, and `on`/`yes` stay strings.
 """
 import posixpath
 import re
@@ -45,16 +48,17 @@ class ComposeError(ValueError):
 
 
 class _Loader(yaml.SafeLoader):
-    """SafeLoader without YAML 1.1 base-60/hex/octal integers. PyYAML reads an unquoted port
-    mapping like `22:22` as 1342; docker compose (YAML 1.2) reads it as a string."""
+    """SafeLoader with YAML 1.2 ints and bools, as docker compose reads them. YAML 1.1 (PyYAML)
+    reads an unquoted port mapping like `22:22` as the base-60 int 1342, and on/yes as true."""
 
 
+_INT, _BOOL = "tag:yaml.org,2002:int", "tag:yaml.org,2002:bool"
 _Loader.yaml_implicit_resolvers = {
-    first: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:int"]
+    first: [(tag, rx) for tag, rx in resolvers if tag not in (_INT, _BOOL)]
     for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
-_Loader.add_implicit_resolver("tag:yaml.org,2002:int", re.compile(r"^[-+]?(0|[1-9][0-9]*)$"),
-                              list("-+0123456789"))
+_Loader.add_implicit_resolver(_INT, re.compile(r"^[-+]?(0|[1-9][0-9]*)$"), list("-+0123456789"))
+_Loader.add_implicit_resolver(_BOOL, re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
 
 
 def _extension(key) -> bool:
@@ -71,6 +75,7 @@ class Service:
     args: list[str] | None = None      # Kubernetes args = compose command
     env: dict[str, str] = field(default_factory=dict)
     port: int = 0              # only set on the exposed service
+    image_of: str = ""         # runs the image built by this other service (compose image reuse)
 
     def to_scenario(self) -> dict:
         """The form the k8s-monopod scenario reads from `additional.services`."""
@@ -88,10 +93,15 @@ class Service:
 
 def _cmd(value, what: str) -> list[str]:
     if isinstance(value, str):
-        return shlex.split(value)
-    if isinstance(value, list) and all(isinstance(v, (str, int, float)) for v in value):
-        return [str(v) for v in value]
-    raise ComposeError(f"{what}: expected a string or a list of strings")
+        cmd = shlex.split(value)
+    elif isinstance(value, list) and all(isinstance(v, (str, int, float)) for v in value):
+        cmd = [str(v) for v in value]
+    else:
+        raise ComposeError(f"{what}: expected a string or a list of strings")
+    if not cmd:
+        # Compose clears the image's value with an empty one; Kubernetes treats empty as unset.
+        raise ComposeError(f"{what}: an empty value is not supported")
+    return cmd
 
 
 def _env(value, svc: str) -> dict[str, str]:
@@ -127,7 +137,13 @@ def _container_ports(svc: str, spec: dict) -> list[int]:
         entries += value
     ports = []
     for entry in entries:
-        raw = entry.get("target") if isinstance(entry, dict) else str(entry).split("/")[0].split(":")[-1]
+        if isinstance(entry, dict):
+            raw, proto = entry.get("target"), str(entry.get("protocol", "tcp"))
+        else:
+            raw, _, proto = str(entry).partition("/")
+            raw = raw.split(":")[-1]
+        if (proto or "tcp").lower() != "tcp":
+            raise ComposeError(f"service '{svc}': port {entry!r}: only TCP is supported")
         try:
             port = int(raw)
         except (TypeError, ValueError):
@@ -186,6 +202,7 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
     compose_dir = posixpath.dirname(compose_path)
     warnings: list[str] = []
     services: list[Service] = []
+    built: dict[str, str] = {}  # image name given with `build` -> service that builds it
     ports: dict[str, list[int]] = {}
     seen_ports: dict[int, str] = {}
 
@@ -205,6 +222,8 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
         svc = Service(name=name, env=_env(spec.get("environment"), name))
         if "build" in spec:
             svc.context, svc.dockerfile = _build(name, spec["build"], compose_dir)
+            if spec.get("image"):
+                built[str(spec["image"])] = name
         elif spec.get("image"):
             svc.image = str(spec["image"])
         else:
@@ -221,6 +240,10 @@ def parse_compose(text: str, compose_path: str = "docker-compose.yml",
                                    "they share one network namespace")
             seen_ports[p] = name
         services.append(svc)
+
+    for s in services:
+        if not s.context and s.image in built:
+            s.image, s.image_of = "", built[s.image]
 
     if expose:
         if expose not in ports:
