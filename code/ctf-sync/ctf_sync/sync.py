@@ -8,7 +8,8 @@ Each run:
      its `challenge.yml`:
        - no `deploy:` block -> static challenge (synced via `ctfcli`)
        - has `deploy:` block -> containerized challenge (built via buildkitd, registered as
-         `dynamic_iac` in CTFd / chall-manager)
+         `dynamic_iac` in CTFd / chall-manager); `deploy.compose` makes it a multi-container
+         challenge from a docker-compose file (see compose.py)
   4. Sync changed static challenges (tracked by git tree hash).
   5. Build + push missing container images (content-addressed tags) and register/update each
      containerized challenge as `dynamic_iac`.
@@ -32,6 +33,7 @@ import requests
 import yaml
 
 from .common import CtfdApi, env, log, wait_for_ctfd
+from .compose import ComposeError, Service, parse_compose
 
 REPO_DIR = Path(env("REPO_DIR", "/data/repo"))
 STATE_FILE = Path(env("STATE_FILE", "/data/last-synced-commit"))
@@ -58,6 +60,8 @@ class Challenge:
     flag_prefix: str = ""
     flag_env: str = "FLAG"
     timeout: int = 900
+    compose: str = ""  # docker-compose file, relative to the challenge dir (multi-container)
+    expose: str = ""   # compose service players connect to
     mana_cost: int = 1  # counts towards the per-player/team cap (INSTANCES_PER_SOURCE)
     shared: bool = False
     destroy_on_flag: bool = True
@@ -67,14 +71,33 @@ class Challenge:
     slug: str = ""
     image: str = ""
     flag: str = ""
+    services: list[Service] = field(default_factory=list)
+    error: str = ""
 
     @property
     def dir(self) -> Path:
         return REPO_DIR / self.path
 
     @property
-    def context_dir(self) -> Path:
-        return self.dir / self.context
+    def builds(self) -> list["BuildJob"]:
+        """Images this challenge needs built: one per compose service with `build`, or the
+        single Dockerfile of a plain containerized challenge."""
+        if self.compose:
+            return [BuildJob(self, self.dir / s.context, s.dockerfile, s.image)
+                    for s in self.services if s.context]
+        return [BuildJob(self, self.dir / self.context, self.dockerfile, self.image)]
+
+
+# Set at runtime, never from challenge.yml's deploy block.
+RUNTIME_FIELDS = {"path", "meta", "name", "slug", "image", "flag", "services", "error"}
+
+
+@dataclass
+class BuildJob:
+    challenge: Challenge
+    context_dir: Path
+    dockerfile: str
+    image: str
 
 
 # --------------------------------------------------------------------------- git
@@ -158,24 +181,44 @@ def load_active_challenges() -> tuple[list[str], list[Challenge]]:
 
         c = Challenge(path=rel_path, meta=meta)
         for k, v in deploy.items():
-            if hasattr(c, k):
+            if hasattr(c, k) and k not in RUNTIME_FIELDS:
                 setattr(c, k, v)
         c.name = meta["name"]
         c.slug = re.sub(r"[^a-z0-9]+", "-", Path(rel_path).name.lower()).strip("-")
         flags = meta.get("flags") or []
         if flags and not c.dynamic_flag:
             c.flag = flags[0] if isinstance(flags[0], str) else flags[0].get("content", "")
-        c.image = f"{IMAGE_PREFIX}/{c.slug}:{content_tag(c)}"
+        if c.compose:
+            try:
+                load_compose(c)
+            except (ComposeError, OSError, RuntimeError) as e:
+                c.error = f"{c.compose}: {e}"
+                log(f"[!] {c.name}: {c.error}")
+        else:
+            c.image = f"{IMAGE_PREFIX}/{c.slug}:{content_tag(c.path, c.context, c.dockerfile, c.flag)}"
         dynamic.append(c)
 
     return sorted(set(static_dirs)), dynamic
 
 
-def content_tag(c: Challenge) -> str:
+def load_compose(c: Challenge) -> None:
+    """Fills c.services from the compose file; c.image/c.port become the exposed service's."""
+    compose_path = Path(c.compose).as_posix()
+    c.services, warnings = parse_compose((c.dir / compose_path).read_text(), compose_path, c.expose)
+    for w in warnings:
+        log(f"[*] {c.name}: {w}")
+    for s in c.services:
+        if s.context:
+            s.image = f"{IMAGE_PREFIX}/{c.slug}-{s.name}:{content_tag(c.path, s.context, s.dockerfile, c.flag)}"
+    exposed = c.services[0]
+    c.image, c.port = exposed.image, exposed.port
+
+
+def content_tag(path: str, context: str, dockerfile: str, flag: str) -> str:
     """Tag derived from the build inputs: identical inputs -> identical tag -> no rebuild."""
     # Path() drops "." segments, so context "." resolves to the challenge dir itself.
-    tree = git("rev-parse", f"HEAD:{(Path(c.path) / c.context).as_posix()}", cwd=REPO_DIR, capture=True)
-    h = hashlib.sha256(f"{tree}\0{c.dockerfile}\0{c.flag}".encode()).hexdigest()
+    tree = git("rev-parse", f"HEAD:{(Path(path) / context).as_posix()}", cwd=REPO_DIR, capture=True)
+    h = hashlib.sha256(f"{tree}\0{dockerfile}\0{flag}".encode()).hexdigest()
     return h[:16]
 
 
@@ -193,12 +236,13 @@ def image_exists(image: str) -> bool:
     return r.status_code == 200
 
 
-def build(c: Challenge) -> tuple[Challenge, bool, str]:
-    ctx = c.context_dir
+def build(job: BuildJob) -> tuple[BuildJob, bool, str]:
+    c = job.challenge
+    ctx = job.context_dir
     tmp = None
     try:
         # Backwards-compat: if a Dockerfile COPYs flag.txt that isn't committed, inject it.
-        df = ctx / c.dockerfile
+        df = ctx / job.dockerfile
         if c.flag and not (ctx / "flag.txt").exists() and "flag.txt" in df.read_text(errors="ignore"):
             tmp = Path(tempfile.mkdtemp(prefix=f"ctx-{c.slug}-"))
             shutil.copytree(ctx, tmp, dirs_exist_ok=True, symlinks=True)
@@ -209,36 +253,38 @@ def build(c: Challenge) -> tuple[Challenge, bool, str]:
              "--frontend", "dockerfile.v0",
              "--local", f"context={ctx}",
              "--local", f"dockerfile={ctx}",
-             "--opt", f"filename={c.dockerfile}",
-             "--output", f"type=image,name={c.image},push=true",
+             "--opt", f"filename={job.dockerfile}",
+             "--output", f"type=image,name={job.image},push=true",
              "--progress", "plain"],
             capture_output=True, text=True,
         )
-        return c, r.returncode == 0, r.stdout + r.stderr
+        return job, r.returncode == 0, r.stdout + r.stderr
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
 def build_missing(challenges: list[Challenge]) -> list[Challenge]:
-    """Builds missing images in parallel. Returns challenges whose image is available."""
-    todo = [c for c in challenges if not image_exists(c.image)]
-    ready = [c for c in challenges if c not in todo]
-    for c in ready:
-        log(f"[=] {c.name}: {c.image} up to date")
-    if not todo:
-        return ready
+    """Builds missing images in parallel. Returns challenges whose images are all available."""
+    valid = [c for c in challenges if not c.error]
+    todo = [j for c in valid for j in c.builds if not image_exists(j.image)]
+    for c in valid:
+        for j in c.builds:
+            if j not in todo:
+                log(f"[=] {c.name}: {j.image} up to date")
 
-    log(f"[*] Building {len(todo)} image(s), {BUILD_CONCURRENCY} at a time...")
-    with ThreadPoolExecutor(BUILD_CONCURRENCY) as pool:
-        for c, ok, output in pool.map(build, todo):
-            if ok:
-                log(f"[+] Built {c.image}")
-                ready.append(c)
-            else:
-                tail = "\n".join(output.splitlines()[-40:])
-                log(f"[!] Build FAILED for {c.name}:\n{tail}\n---")
-    return ready
+    failed: set[str] = set()
+    if todo:
+        log(f"[*] Building {len(todo)} image(s), {BUILD_CONCURRENCY} at a time...")
+        with ThreadPoolExecutor(BUILD_CONCURRENCY) as pool:
+            for j, ok, output in pool.map(build, todo):
+                if ok:
+                    log(f"[+] Built {j.image}")
+                else:
+                    failed.add(j.challenge.name)
+                    tail = "\n".join(output.splitlines()[-40:])
+                    log(f"[!] Build FAILED for {j.challenge.name} ({j.image}):\n{tail}\n---")
+    return [c for c in valid if c.name not in failed]
 
 
 # --------------------------------------------------------------------------- CTFd
@@ -247,7 +293,9 @@ def register(api: CtfdApi, c: Challenge, existing: dict | None) -> None:
     meta = c.meta
     additional = {"image": c.image, "port": str(c.port), "protocol": c.protocol,
                   "host": env("CHALLENGE_HOST")}
-    if c.command:
+    if c.services:
+        additional["services"] = json.dumps([s.to_scenario() for s in c.services])
+    elif c.command:
         additional["command"] = json.dumps(c.command)
     if c.dynamic_flag:
         additional["dynamic_flag"] = "true"

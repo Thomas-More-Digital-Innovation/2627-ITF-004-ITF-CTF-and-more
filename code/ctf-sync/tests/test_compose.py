@@ -1,0 +1,90 @@
+"""Run from code/ctf-sync: python3 -m unittest discover -s tests"""
+import unittest
+
+from ctf_sync.compose import MAX_SERVICES, ComposeError, parse_compose
+
+WEB_DB = """
+services:
+  web:
+    build: ./web
+    ports: ["8080:80"]
+    environment:
+      DB_HOST: db
+      DEBUG: false
+    depends_on: [db]
+  db:
+    image: postgres:16
+    environment:
+      - POSTGRES_PASSWORD=secret
+    command: postgres -c log_statement=all
+"""
+
+
+class ParseCompose(unittest.TestCase):
+    def test_web_and_db(self):
+        services, warnings = parse_compose(WEB_DB)
+        web, db = services
+        self.assertEqual((web.name, web.context, web.dockerfile, web.port), ("web", "web", "Dockerfile", 80))
+        self.assertEqual(web.env, {"DB_HOST": "db", "DEBUG": "false"})
+        self.assertEqual((db.image, db.context, db.port), ("postgres:16", "", 0))
+        self.assertEqual(db.env, {"POSTGRES_PASSWORD": "secret"})
+        self.assertEqual(db.args, ["postgres", "-c", "log_statement=all"])
+        self.assertIsNone(db.command)
+        self.assertEqual(warnings, ["service 'web': 'depends_on' is ignored"])
+
+    def test_exposed_service_comes_first(self):
+        services, _ = parse_compose("services:\n  db: {image: redis}\n  app: {image: a, ports: ['5000']}\n")
+        self.assertEqual([s.name for s in services], ["app", "db"])
+        self.assertEqual(services[0].to_scenario(), {"name": "app", "image": "a", "port": 5000})
+
+    def test_build_context_relative_to_compose_file(self):
+        doc = "services:\n  app:\n    build: {context: ../app, dockerfile: Dockerfile.prod}\n    ports: ['80']\n"
+        (app,), _ = parse_compose(doc, "deploy/docker-compose.yml")
+        self.assertEqual((app.context, app.dockerfile), ("app", "Dockerfile.prod"))
+
+    def test_entrypoint_maps_to_command(self):
+        (s,), _ = parse_compose("services:\n  a: {image: x, entrypoint: [sh, -c], command: 'echo hi', ports: [80]}\n")
+        self.assertEqual((s.command, s.args), (["sh", "-c"], ["echo", "hi"]))
+
+    def test_port_formats(self):
+        for entry, want in [("'80'", 80), ("'127.0.0.1:8080:80/tcp'", 80), ("{target: 22, published: 2222}", 22)]:
+            (s,), _ = parse_compose(f"services:\n  a:\n    image: x\n    ports: [{entry}]\n")
+            self.assertEqual(s.port, want, entry)
+
+    def test_explicit_expose(self):
+        doc = "services:\n  a: {image: x, ports: ['80']}\n  b: {image: y, ports: ['81']}\n"
+        services, _ = parse_compose(doc, expose="b")
+        self.assertEqual([(s.name, s.port) for s in services], [("b", 81), ("a", 0)])
+
+    def test_expose_via_expose_key(self):
+        services, _ = parse_compose("services:\n  a: {image: x, expose: ['9000']}\n", expose="a")
+        self.assertEqual(services[0].port, 9000)
+
+    def assertRejected(self, doc, fragment, **kw):
+        with self.assertRaises(ComposeError) as cm:
+            parse_compose(doc, **kw)
+        self.assertIn(fragment, str(cm.exception))
+
+    def test_rejections(self):
+        self.assertRejected("services:\n  a: {image: x, ports: [80], volumes: ['./d:/d']}\n", "'volumes' is not supported")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], privileged: true}\n", "'privileged' is not supported")
+        self.assertRejected("services:\n  a: {image: x, ports: [80]}\nvolumes: {data: {}}\n", "top-level volumes")
+        self.assertRejected("services:\n  my_app: {image: x, ports: [80]}\n", "service name 'my_app'")
+        self.assertRejected("services:\n  a: {ports: [80]}\n", "needs build or image")
+        self.assertRejected("services:\n  a: {image: x, ports: [80]}\n  b: {image: y, expose: [80]}\n", "both use port 80")
+        self.assertRejected("services:\n  a: {image: x, ports: [80]}\n  b: {image: y, ports: [81]}\n", "ambiguous")
+        self.assertRejected("services:\n  a: {image: x}\n", "ambiguous")
+        self.assertRejected("services:\n  a: {image: x}\n", "declares no port", expose="a")
+        self.assertRejected("services:\n  a: {image: x, ports: [80]}\n", "no service named 'b'", expose="b")
+        self.assertRejected("services:\n  a: {image: x, ports: ['8000-8010']}\n", "ranges are not supported")
+        self.assertRejected("services:\n  a: {build: ../../etc, ports: [80]}\n", "inside the challenge directory")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], environment: [TOKEN]}\n", "KEY=value")
+        self.assertRejected("services:\n  a: {image: x, ports: [80], environment: {TOKEN: }}\n", "has no value")
+        many = "services:\n" + "".join(f"  s{i}: {{image: x, expose: ['{1000 + i}']}}\n" for i in range(MAX_SERVICES + 1))
+        self.assertRejected(many, "at most")
+        self.assertRejected("services: {}\n", "no services")
+        self.assertRejected("x: [\n", "invalid YAML")
+
+
+if __name__ == "__main__":
+    unittest.main()

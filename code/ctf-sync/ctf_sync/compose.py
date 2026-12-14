@@ -1,0 +1,210 @@
+"""Multi-container challenges from a docker-compose file.
+
+A containerized challenge (one with a `deploy:` block in challenge.yml) can point to a compose
+file instead of a single Dockerfile:
+
+    deploy:
+      compose: docker-compose.yml   # relative to the challenge directory
+      expose: web                   # service players connect to; optional if only one has `ports`
+      protocol: http                # http | tcp | ssh, as for single-container challenges
+      dynamic_flag: true            # the flag env var is set in every service
+
+Each instance runs all services as containers of ONE pod. Every service name resolves to
+127.0.0.1 (hostAliases), so `db:5432` works as it does under compose. Consequences:
+  - two services cannot listen on the same port;
+  - services start together: `depends_on` is ignored, so a service must retry until the
+    services it needs are up;
+  - every container gets the per-container limits of challenge-limits.yaml (500m / 512Mi).
+
+Supported per service: build (string or context/dockerfile), image, command, entrypoint,
+environment, ports, expose. Ignored: depends_on, restart, container_name, healthcheck.
+Anything else (volumes, networks, privileged, cap_add, ...) is rejected, as are top-level
+volumes/networks, so a challenge never silently runs differently than its compose file says.
+`${VAR}` interpolation is not done.
+"""
+import posixpath
+import re
+import shlex
+from dataclasses import dataclass, field
+
+import yaml
+
+MAX_SERVICES = 4
+
+SUPPORTED_KEYS = {"build", "image", "command", "entrypoint", "environment", "ports", "expose"}
+IGNORED_KEYS = {"depends_on", "restart", "container_name", "healthcheck"}
+TOP_LEVEL_KEYS = {"services", "version", "name", "volumes", "networks"}
+DNS_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+
+
+class ComposeError(ValueError):
+    pass
+
+
+@dataclass
+class Service:
+    name: str
+    image: str = ""            # image to run; for built services filled in by the sync
+    context: str = ""          # build context relative to the challenge dir; "" = prebuilt image
+    dockerfile: str = "Dockerfile"
+    command: list[str] | None = None   # Kubernetes command = compose entrypoint
+    args: list[str] | None = None      # Kubernetes args = compose command
+    env: dict[str, str] = field(default_factory=dict)
+    port: int = 0              # only set on the exposed service
+
+    def to_scenario(self) -> dict:
+        """The form the k8s-monopod scenario reads from `additional.services`."""
+        out: dict = {"name": self.name, "image": self.image}
+        if self.command:
+            out["command"] = self.command
+        if self.args:
+            out["args"] = self.args
+        if self.env:
+            out["env"] = self.env
+        if self.port:
+            out["port"] = self.port
+        return out
+
+
+def _cmd(value, what: str) -> list[str]:
+    if isinstance(value, str):
+        return shlex.split(value)
+    if isinstance(value, list) and all(isinstance(v, (str, int, float)) for v in value):
+        return [str(v) for v in value]
+    raise ComposeError(f"{what}: expected a string or a list of strings")
+
+
+def _env(value, svc: str) -> dict[str, str]:
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        items = value.items()
+    elif isinstance(value, list):
+        items = []
+        for entry in value:
+            if not isinstance(entry, str) or "=" not in entry:
+                raise ComposeError(f"service '{svc}': environment entry {entry!r} needs KEY=value")
+            items.append(entry.split("=", 1))
+    else:
+        raise ComposeError(f"service '{svc}': environment must be a mapping or a list")
+    env = {}
+    for k, v in items:
+        if v is None:
+            raise ComposeError(f"service '{svc}': environment {k} has no value "
+                               "(values from the host environment are not supported)")
+        env[str(k)] = str(v).lower() if isinstance(v, bool) else str(v)
+    return env
+
+
+def _container_ports(svc: str, spec: dict) -> list[int]:
+    """Container-side ports from `ports` ("80", "8080:80", "127.0.0.1:8080:80/tcp", {target: 80})
+    and `expose`."""
+    ports = []
+    for entry in (spec.get("ports") or []) + (spec.get("expose") or []):
+        raw = entry.get("target") if isinstance(entry, dict) else str(entry).split("/")[0].split(":")[-1]
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            raise ComposeError(f"service '{svc}': cannot read port {entry!r} (ranges are not supported)")
+        if not 0 < port < 65536:
+            raise ComposeError(f"service '{svc}': port {port} out of range")
+        ports.append(port)
+    return ports
+
+
+def _build(svc: str, value, compose_dir: str) -> tuple[str, str]:
+    if isinstance(value, str):
+        ctx, dockerfile = value, "Dockerfile"
+    elif isinstance(value, dict):
+        extra = set(value) - {"context", "dockerfile"}
+        if extra:
+            raise ComposeError(f"service '{svc}': build.{sorted(extra)[0]} is not supported")
+        ctx, dockerfile = value.get("context", "."), value.get("dockerfile", "Dockerfile")
+    else:
+        raise ComposeError(f"service '{svc}': build must be a path or a mapping")
+    ctx = posixpath.normpath(posixpath.join(compose_dir, str(ctx)))
+    if ctx.startswith("..") or posixpath.isabs(ctx):
+        raise ComposeError(f"service '{svc}': build context must stay inside the challenge directory")
+    return ctx, str(dockerfile)
+
+
+def parse_compose(text: str, compose_path: str = "docker-compose.yml",
+                  expose: str = "") -> tuple[list[Service], list[str]]:
+    """Parses a compose file. `compose_path` is relative to the challenge dir and only used to
+    resolve build contexts. Returns (services, warnings); the exposed service has `port` set."""
+    try:
+        doc = yaml.safe_load(text) or {}
+    except yaml.YAMLError as e:
+        raise ComposeError(f"invalid YAML: {e}")
+    if not isinstance(doc, dict):
+        raise ComposeError("compose file must be a mapping")
+    unknown = set(doc) - TOP_LEVEL_KEYS
+    if unknown:
+        raise ComposeError(f"top-level '{sorted(unknown)[0]}' is not supported")
+    for key in ("volumes", "networks"):
+        if doc.get(key):
+            raise ComposeError(f"top-level {key} are not supported (all services share one pod)")
+
+    specs = doc.get("services") or {}
+    if not isinstance(specs, dict) or not specs:
+        raise ComposeError("no services defined")
+    if len(specs) > MAX_SERVICES:
+        raise ComposeError(f"{len(specs)} services, at most {MAX_SERVICES} are allowed")
+
+    compose_dir = posixpath.dirname(compose_path)
+    warnings: list[str] = []
+    services: list[Service] = []
+    ports: dict[str, list[int]] = {}
+    seen_ports: dict[int, str] = {}
+
+    for name, spec in specs.items():
+        name = str(name)
+        spec = spec or {}
+        if not DNS_LABEL.match(name):
+            raise ComposeError(f"service name '{name}' must be lowercase letters, digits and '-' "
+                               "(it becomes a container name and a hostname)")
+        if not isinstance(spec, dict):
+            raise ComposeError(f"service '{name}' must be a mapping")
+        unsupported = set(spec) - SUPPORTED_KEYS - IGNORED_KEYS
+        if unsupported:
+            raise ComposeError(f"service '{name}': '{sorted(unsupported)[0]}' is not supported")
+        for key in sorted(set(spec) & IGNORED_KEYS):
+            warnings.append(f"service '{name}': '{key}' is ignored")
+
+        svc = Service(name=name, env=_env(spec.get("environment"), name))
+        if "build" in spec:
+            svc.context, svc.dockerfile = _build(name, spec["build"], compose_dir)
+        elif spec.get("image"):
+            svc.image = str(spec["image"])
+        else:
+            raise ComposeError(f"service '{name}' needs build or image")
+        if "entrypoint" in spec:
+            svc.command = _cmd(spec["entrypoint"], f"service '{name}': entrypoint")
+        if "command" in spec:
+            svc.args = _cmd(spec["command"], f"service '{name}': command")
+
+        ports[name] = _container_ports(name, spec)
+        for p in set(ports[name]):
+            if p in seen_ports:
+                raise ComposeError(f"services '{seen_ports[p]}' and '{name}' both use port {p}; "
+                                   "they share one network namespace")
+            seen_ports[p] = name
+        services.append(svc)
+
+    if expose:
+        if expose not in ports:
+            raise ComposeError(f"expose: no service named '{expose}'")
+    else:
+        published = [n for n in ports if (specs[n] or {}).get("ports")]
+        if len(published) != 1:
+            raise ComposeError("set deploy.expose: the exposed service is ambiguous "
+                               f"({len(published)} services have ports)")
+        expose = published[0]
+    if not ports[expose]:
+        raise ComposeError(f"exposed service '{expose}' declares no port")
+    if len(ports[expose]) > 1:
+        warnings.append(f"service '{expose}': only port {ports[expose][0]} is exposed")
+    next(s for s in services if s.name == expose).port = ports[expose][0]
+    # Exposed service first: it is the "primary" container (its image seeds the dynamic flag).
+    services.sort(key=lambda s: s.name != expose)
+    return services, warnings
