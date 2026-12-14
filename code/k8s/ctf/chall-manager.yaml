@@ -1,5 +1,7 @@
 # On-demand per-player/per-team challenge instancer (ctfer-io/chall-manager)
 # Includes a built-in k8s-monopod scenario compiler & reaper sidecar so no registry:2 is needed.
+# The scenario runs one pod per instance: one container, or one per service of a compose-based
+# challenge (additional.services, see code/ctf-sync/ctf_sync/compose.py).
 #
 # One replica, scaled vertically. Each instance create/delete runs a Pulumi program, so CPU is what
 # limits it: in the 50-player load test a 2-CPU limit sat at 100% and no create finished in 6 minutes.
@@ -123,6 +125,7 @@ data:
     	"io"
     	"net/http"
     	"os"
+    	"sort"
     	"strconv"
     	"strings"
     	"time"
@@ -166,6 +169,93 @@ data:
     	defer resp.Body.Close()
     	out, _ := io.ReadAll(resp.Body)
     	return out, resp.StatusCode, nil
+    }
+
+    // One container of the instance pod. Multi-container challenges (ctf-sync, deploy.compose) pass
+    // a JSON list of these in additional["services"]; the exposed one has Port set and comes first.
+    type service struct {
+    	Name    string            `json:"name"`
+    	Image   string            `json:"image"`
+    	Command []string          `json:"command"`
+    	Args    []string          `json:"args"`
+    	Env     map[string]string `json:"env"`
+    	Port    int               `json:"port"`
+    }
+
+    func newContainer(s service, flagEnv, flag string) map[string]any {
+    	// Services players don't connect to (a compose challenge's database, ...) get half the CPU, so
+    	// multi-container instances use up the namespace's quotas less quickly. Not half the memory
+    	// limit: MySQL/MariaDB need ~400Mi idle and would be OOM-killed.
+    	requests := map[string]any{"cpu": "50m", "memory": "64Mi"}
+    	limits := map[string]any{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "1Gi"}
+    	if s.Port == 0 {
+    		requests = map[string]any{"cpu": "25m", "memory": "32Mi"}
+    		limits = map[string]any{"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "1Gi"}
+    	}
+    	c := map[string]any{
+    		"name":            s.Name,
+    		"image":           s.Image,
+    		"imagePullPolicy": "IfNotPresent",
+    		// Root/setuid is kept (sshd, su, priv-esc challenges need it); the
+    		// user namespace (hostUsers=false) makes that root unprivileged on the node.
+    		"securityContext": map[string]any{
+    			"privileged":   false,
+    			"capabilities": map[string]any{"drop": []string{"NET_RAW", "MKNOD"}},
+    		},
+    		"resources": map[string]any{
+    			"requests": requests,
+    			"limits":   limits,
+    		},
+    	}
+    	if s.Port > 0 {
+    		c["ports"] = []map[string]any{{"containerPort": s.Port}}
+    	}
+    	env := []map[string]any{}
+    	keys := make([]string, 0, len(s.Env))
+    	for k := range s.Env {
+    		keys = append(keys, k)
+    	}
+    	sort.Strings(keys)
+    	for _, k := range keys {
+    		if k != flagEnv || flag == "" {
+    			env = append(env, map[string]any{"name": k, "value": s.Env[k]})
+    		}
+    	}
+    	if flag != "" {
+    		env = append(env, map[string]any{"name": flagEnv, "value": flag})
+    	}
+    	if len(env) > 0 {
+    		c["env"] = env
+    	}
+    	if len(s.Command) > 0 {
+    		c["command"] = s.Command
+    	}
+    	if len(s.Args) > 0 {
+    		c["args"] = s.Args
+    	}
+    	return c
+    }
+
+    // The dynamic flag goes to the services that list flagEnv in their env (so a web service
+    // doesn't leak a flag only the db should hold); if none does, to every service.
+    func buildContainers(services []service, flagEnv, flag string) ([]map[string]any, []string) {
+    	scoped := false
+    	for _, s := range services {
+    		if _, ok := s.Env[flagEnv]; ok {
+    			scoped = true
+    		}
+    	}
+    	containers := []map[string]any{}
+    	hostnames := []string{}
+    	for _, s := range services {
+    		f := flag
+    		if _, ok := s.Env[flagEnv]; scoped && !ok {
+    			f = ""
+    		}
+    		containers = append(containers, newContainer(s, flagEnv, f))
+    		hostnames = append(hostnames, s.Name)
+    	}
+    	return containers, hostnames
     }
 
     func main() {
@@ -221,35 +311,24 @@ data:
     			}
     		}
 
-    		container := map[string]any{
-    			"name":            "chall",
-    			"image":           image,
-    			"imagePullPolicy": "IfNotPresent",
-    			"ports": []map[string]any{
-    				{"containerPort": port},
-    			},
-    			// Root/setuid is kept (sshd, su, priv-esc challenges need it); the
-    			// user namespace (hostUsers=false) makes that root unprivileged on the node.
-    			"securityContext": map[string]any{
-    				"privileged":   false,
-    				"capabilities": map[string]any{"drop": []string{"NET_RAW", "MKNOD"}},
-    			},
-    			"resources": map[string]any{
-    				"requests": map[string]any{"cpu": "50m", "memory": "64Mi"},
-    				"limits":   map[string]any{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
-    			},
-    		}
-    		if dynamicFlag != "" {
-    			container["env"] = []map[string]any{
-    				{"name": flagEnv, "value": dynamicFlag},
+    		var services []service
+    		if svcStr := add["services"]; svcStr != "" {
+    			if err := json.Unmarshal([]byte(svcStr), &services); err != nil {
+    				return fmt.Errorf("invalid services: %v", err)
     			}
-    		}
-    		if cmdStr := add["command"]; cmdStr != "" {
-    			var cmdSlice []string
-    			if json.Unmarshal([]byte(cmdStr), &cmdSlice) == nil && len(cmdSlice) > 0 {
-    				container["command"] = cmdSlice
+    			if len(services) == 0 {
+    				return fmt.Errorf("services list is empty")
     			}
+    		} else {
+    			s := service{Name: "chall", Image: image, Port: port}
+    			// Only a clean decode is used: Go fills undecodable items with "" (["sleep", ""]).
+    			var cmd []string
+    			if cmdStr := add["command"]; cmdStr != "" && json.Unmarshal([]byte(cmdStr), &cmd) == nil {
+    				s.Command = cmd
+    			}
+    			services = []service{s}
     		}
+    		containers, hostnames := buildContainers(services, flagEnv, dynamicFlag)
 
     		name := fmt.Sprintf("chall-%s", id)
     		labels := map[string]string{
@@ -277,7 +356,12 @@ data:
     						"securityContext": map[string]any{
     							"seccompProfile": map[string]any{"type": "RuntimeDefault"},
     						},
-    						"containers": []map[string]any{container},
+    						"containers": containers,
+    						// Compose-style service names: all containers share the pod's network
+    						// namespace, so each service name points at localhost.
+    						"hostAliases": []map[string]any{
+    							{"ip": "127.0.0.1", "hostnames": hostnames},
+    						},
     					},
     				},
     			},
@@ -491,7 +575,7 @@ spec:
   template:
     metadata:
       annotations:
-        ctf.dock/scenario-version: "5"
+        ctf.dock/scenario-version: "6"
       labels:
         app.kubernetes.io/name: chall-manager
         app.kubernetes.io/part-of: ctf-instancer
