@@ -20,14 +20,17 @@ NAMESPACE = "ctf"
 TOKEN_SECRET = "ctfd-admin-token"
 THEME = "bsides-limburg"
 
+# expiration=None would fall back to CTFd's default of 30 days.
 MINT_SNIPPET = (
+    "import datetime\n"
     "from CTFd import create_app\n"
     "from CTFd.models import Users\n"
     "from CTFd.utils.security.auth import generate_user_token\n"
     "app = create_app()\n"
     "with app.app_context():\n"
     "    admin = Users.query.filter_by(type='admin').first()\n"
-    "    tok = generate_user_token(admin, expiration=None, description='ctf-sync')\n"
+    "    expiration = datetime.datetime.utcnow() + datetime.timedelta(days=3650)\n"
+    "    tok = generate_user_token(admin, expiration=expiration, description='ctf-sync')\n"
     "    print('MINTED_TOKEN=' + tok.value)\n"
 )
 

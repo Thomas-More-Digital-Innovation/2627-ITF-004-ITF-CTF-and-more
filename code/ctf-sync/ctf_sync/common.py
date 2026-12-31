@@ -57,8 +57,15 @@ class CtfdApi:
         self._req("DELETE", path, **kw)
 
     def token_valid(self) -> bool:
+        # CTFd only looks at the token on JSON requests; without the header it redirects to /login,
+        # which answers 200 for any token.
         try:
-            r = self.s.get(f"{self.url}/api/v1/users/me", timeout=10)
-            return r.ok
+            r = self.s.get(
+                f"{self.url}/api/v1/users/me",
+                headers={"Content-Type": "application/json"},
+                allow_redirects=False,
+                timeout=10,
+            )
+            return r.status_code == 200
         except requests.RequestException:
             return False
